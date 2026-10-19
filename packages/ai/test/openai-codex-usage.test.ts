@@ -53,6 +53,130 @@ function fakeFetch(payload: unknown): FetchImpl {
 }
 
 describe("openai-codex usage parser", () => {
+	it("reports a monthly credit budget when Business accounts have no rolling windows", async () => {
+		const report = await openaiCodexUsageProvider.fetchUsage(
+			{
+				provider: "openai-codex",
+				credential: { type: "oauth", accessToken: accessTokenFixture, accountId: "acct-1" },
+			},
+			{
+				fetch: fakeFetch({
+					plan_type: "business",
+					rate_limit: null,
+					additional_rate_limits: null,
+					credits: { has_credits: true, balance: null },
+					spend_control: {
+						reached: false,
+						individual_limit: {
+							unit: "credit",
+							limit: "1000",
+							used: "912.5",
+							remaining: "87.5",
+							reset_at: 2_000_000_000,
+							reset_after_seconds: 3600,
+						},
+					},
+				}),
+			},
+		);
+
+		expect(report?.limits).toEqual([
+			{
+				id: "openai-codex:monthly",
+				label: "Monthly",
+				scope: { provider: "openai-codex", accountId: "acct-1", windowId: "monthly", shared: true },
+				window: { id: "monthly", label: "Monthly", resetsAt: 2_000_000_000_000 },
+				amount: {
+					unit: "credits",
+					limit: 1000,
+					used: 912.5,
+					remaining: 87.5,
+					usedFraction: 0.9125,
+					remainingFraction: 1 - 0.9125,
+				},
+				status: "warning",
+			},
+		]);
+	});
+
+	it("adds the monthly budget without replacing rolling or Spark limits", async () => {
+		const report = await openaiCodexUsageProvider.fetchUsage(
+			{
+				provider: "openai-codex",
+				credential: { type: "oauth", accessToken: accessTokenFixture, accountId: "acct-1" },
+			},
+			{
+				fetch: fakeFetch({
+					...makePayload(),
+					spend_control: {
+						reached: true,
+						individual_limit: { unit: "credit", limit: "1000", used: "1000", remaining: "0" },
+					},
+				}),
+			},
+		);
+
+		expect(report?.limits.map(limit => limit.id)).toEqual([
+			"openai-codex:primary",
+			"openai-codex:secondary",
+			"openai-codex:spark:primary",
+			"openai-codex:spark:secondary",
+			"openai-codex:monthly",
+		]);
+		expect(report?.limits.find(limit => limit.id === "openai-codex:monthly")?.status).toBe("exhausted");
+	});
+
+	it("does not mark an explicitly unreached monthly budget exhausted at a rounded 100%", async () => {
+		const before = Date.now();
+		const report = await openaiCodexUsageProvider.fetchUsage(
+			{
+				provider: "openai-codex",
+				credential: { type: "oauth", accessToken: accessTokenFixture, accountId: "acct-1" },
+			},
+			{
+				fetch: fakeFetch({
+					spend_control: {
+						reached: false,
+						individual_limit: {
+							unit: "credit",
+							limit: "1000",
+							used: "999.5",
+							remaining: "0.5",
+							used_percent: 100,
+							reset_after_seconds: 3600,
+						},
+					},
+				}),
+			},
+		);
+		const monthly = report?.limits.find(limit => limit.id === "openai-codex:monthly");
+		expect(monthly?.amount.usedFraction).toBe(0.9995);
+		expect(monthly?.status).toBe("warning");
+		expect(monthly?.window?.resetsAt).toBeGreaterThanOrEqual(before + 3_600_000);
+		expect(monthly?.window?.resetsAt).toBeLessThanOrEqual(Date.now() + 3_600_000);
+	});
+
+	it.each([
+		["absent budget", null],
+		["unknown unit", { unit: "usd", limit: "1000", used: "100" }],
+		["invalid total", { unit: "credit", limit: "not-a-number", used: "100" }],
+		["missing usage", { unit: "credit", limit: "1000" }],
+	])("preserves rolling usage when spend-control data has %s", async (_name, individualLimit) => {
+		const report = await openaiCodexUsageProvider.fetchUsage(
+			{
+				provider: "openai-codex",
+				credential: { type: "oauth", accessToken: accessTokenFixture, accountId: "acct-1" },
+			},
+			{ fetch: fakeFetch({ ...makePayload(), spend_control: { individual_limit: individualLimit } }) },
+		);
+		expect(report?.limits.map(limit => limit.id)).toEqual([
+			"openai-codex:primary",
+			"openai-codex:secondary",
+			"openai-codex:spark:primary",
+			"openai-codex:spark:secondary",
+		]);
+	});
+
 	it("reports active cyber access without letting a failed entitlement request hide usage", async () => {
 		for (const status of [200, 500]) {
 			const requests: string[] = [];

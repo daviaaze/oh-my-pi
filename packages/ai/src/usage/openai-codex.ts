@@ -53,8 +53,19 @@ interface CodexUsageCreditsPayload {
 	balance?: string | number;
 }
 
+interface CodexSpendControlLimitPayload {
+	unit?: string;
+	limit?: number | string;
+	used?: number | string;
+	remaining?: number | string;
+	used_percent?: number;
+	reset_after_seconds?: number;
+	reset_at?: number;
+}
+
 interface CodexUsageSpendControlPayload {
 	reached?: boolean;
+	individual_limit?: CodexSpendControlLimitPayload | null;
 }
 
 interface CodexUsagePayload {
@@ -88,6 +99,7 @@ interface ParsedUsage {
 	primary?: ParsedUsageWindow;
 	secondary?: ParsedUsageWindow;
 	additional: ParsedAdditionalUsage[];
+	monthly?: ParsedSpendControlLimit;
 	/**
 	 * True when the account can still serve requests on credits after its plan
 	 * windows report `limit_reached`. `/wham/usage` only describes the *plan*
@@ -96,6 +108,16 @@ interface ParsedUsage {
 	 */
 	creditOverage: boolean;
 	raw: CodexUsagePayload;
+}
+
+interface ParsedSpendControlLimit {
+	limit: number;
+	used: number;
+	remaining: number;
+	usedFraction: number;
+	reached?: boolean;
+	resetAfterSeconds?: number;
+	resetAt?: number;
 }
 
 interface JwtPayload {
@@ -234,6 +256,25 @@ function hasPlanCreditOverage(payload: Record<string, unknown>, planLimitReached
 	return spendControl?.reached !== true;
 }
 
+function parseSpendControlLimit(payload: Record<string, unknown>): ParsedSpendControlLimit | undefined {
+	const spendControl = isRecord(payload.spend_control) ? payload.spend_control : undefined;
+	const individualLimit = isRecord(spendControl?.individual_limit) ? spendControl.individual_limit : undefined;
+	if (!individualLimit || individualLimit.unit !== "credit") return undefined;
+	const limit = toNumber(individualLimit.limit);
+	const used = toNumber(individualLimit.used);
+	const remaining = toNumber(individualLimit.remaining);
+	if (limit === undefined || limit <= 0 || used === undefined || remaining === undefined) return undefined;
+	return {
+		limit,
+		used,
+		remaining,
+		usedFraction: Math.min(Math.max(used / limit, 0), 1),
+		reached: toBoolean(spendControl?.reached),
+		resetAfterSeconds: toNumber(individualLimit.reset_after_seconds),
+		resetAt: toNumber(individualLimit.reset_at),
+	};
+}
+
 function parseUsagePayload(payload: unknown): ParsedUsage | null {
 	if (!isRecord(payload)) return null;
 	const planType = typeof payload.plan_type === "string" ? payload.plan_type : undefined;
@@ -242,7 +283,8 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 	const additional = additionalRaw
 		.map(parseAdditionalRateLimit)
 		.filter((value): value is ParsedAdditionalUsage => value !== null);
-	if (!rateLimit && additional.length === 0) return null;
+	const monthly = parseSpendControlLimit(payload);
+	if (!rateLimit && additional.length === 0 && !monthly) return null;
 	const planLimitReached = rateLimit ? toBoolean(rateLimit.limit_reached) : undefined;
 	const parsed: ParsedUsage = {
 		planType,
@@ -251,12 +293,14 @@ function parseUsagePayload(payload: unknown): ParsedUsage | null {
 		primary: rateLimit ? parseUsageWindow(rateLimit.primary_window) : undefined,
 		secondary: rateLimit ? parseUsageWindow(rateLimit.secondary_window) : undefined,
 		additional,
+		monthly,
 		creditOverage: hasPlanCreditOverage(payload, planLimitReached),
 		raw: payload as CodexUsagePayload,
 	};
 	if (
 		!parsed.primary &&
 		!parsed.secondary &&
+		!parsed.monthly &&
 		parsed.allowed === undefined &&
 		parsed.limitReached === undefined &&
 		parsed.additional.length === 0
@@ -289,6 +333,37 @@ function formatWindowLabel(value: number, unit: "hour" | "day"): string {
 	const rounded = Math.round(value);
 	const suffix = rounded === 1 ? unit : `${unit}s`;
 	return `${rounded} ${suffix}`;
+}
+
+function buildMonthlySpendControlLimit(
+	limit: ParsedSpendControlLimit,
+	accountId: string | undefined,
+	nowMs: number,
+): UsageLimit {
+	const resetsAt = resolveResetTime(limit, nowMs);
+	return {
+		id: "openai-codex:monthly",
+		label: "Monthly",
+		scope: {
+			provider: "openai-codex",
+			accountId,
+			windowId: "monthly",
+			shared: true,
+		},
+		window: { id: "monthly", label: "Monthly", ...(resetsAt !== undefined ? { resetsAt } : {}) },
+		amount: {
+			used: limit.used,
+			limit: limit.limit,
+			remaining: limit.remaining,
+			usedFraction: limit.usedFraction,
+			remainingFraction: Math.max(1 - limit.usedFraction, 0),
+			unit: "credits",
+		},
+		status:
+			limit.reached === true
+				? "exhausted"
+				: buildUsageStatus({ usedFraction: limit.usedFraction, explicitlyAllowed: limit.reached === false }),
+	};
 }
 
 function buildWindowLabel(seconds: number): { id: string; label: string } {
@@ -631,6 +706,9 @@ export const openaiCodexUsageProvider: UsageProvider = {
 					}),
 				);
 			}
+		}
+		if (parsed?.monthly) {
+			limits.push(buildMonthlySpendControlLimit(parsed.monthly, accountId, nowMs));
 		}
 
 		const resetCredits = parseResetCredits(payload);
