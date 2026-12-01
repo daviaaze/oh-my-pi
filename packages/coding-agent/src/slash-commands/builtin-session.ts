@@ -1,4 +1,6 @@
 import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
+import type { SessionManager } from "../session/session-manager";
+import { jobHistoryRows, parseJobHistoryLimit } from "./helpers/job-history-report";
 import { reportTextView } from "../modes/controllers/command-views";
 import {
 	formatScheduledConfirmation,
@@ -49,7 +51,7 @@ import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
-const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
+const JOBS_USAGE = "Usage: /jobs [full|history [n]|kill <id>|kill all]";
 const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
 const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
 const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
@@ -260,6 +262,15 @@ function renderJobsText(session: AgentSession, full: boolean): string {
 	return ["Background Jobs", `Running: ${tree.running.length}`, "", `${fence}text`, body, fence].join("\n");
 }
 
+/** `/jobs history [n]` as plain text: the session's newest settled jobs in one fenced block. */
+async function jobsHistoryText(sessionManager: SessionManager, limit: number): Promise<string> {
+	const rows = await jobHistoryRows(sessionManager.getArtifactsDir(), limit);
+	if (rows.length === 0) return "No job history yet. Jobs appear here once they settle.";
+	const body = rows.join("\n");
+	const fence = markdownFenceFor(body);
+	return ["Job History (newest first)", "", `${fence}text`, body, fence].join("\n");
+}
+
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "schedule",
@@ -385,9 +396,10 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
-		acpInputHint: "[full|kill <id>|kill all]",
+		acpInputHint: "[full|history [n]|kill <id>|kill all]",
 		subcommands: subcommands({
 			full: "Show full, untruncated command lines",
+			history: ["Show settled jobs, newest first, with their log files", "[n]"],
 			kill: ["Cancel a running background job", "<id>|all"],
 		}),
 		allowArgs: true,
@@ -399,13 +411,21 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") await runtime.output(jobsKillReply(rest, runtime.session));
-			else if (rest || (verb && verb !== "full")) return usage(JOBS_USAGE, runtime);
+			else if (verb === "history") {
+				const limit = parseJobHistoryLimit(rest);
+				if (limit === undefined) return usage(JOBS_USAGE, runtime);
+				await runtime.output(await jobsHistoryText(runtime.sessionManager, limit));
+			} else if (rest || (verb && verb !== "full")) return usage(JOBS_USAGE, runtime);
 			else await runtime.output(renderJobsText(runtime.session, verb === "full"));
 		},
 		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
-			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
+			else if (verb === "history") {
+				const limit = parseJobHistoryLimit(rest);
+				if (limit === undefined) ctx.showStatus(JOBS_USAGE);
+				else await ctx.handleJobsCommand({ history: limit });
+			} else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
 			// A tray host shows the jobs in its glance: the keys go there.
 			else if (verb || !ctx.focusFleet()) await ctx.handleJobsCommand({ full: verb === "full" });
 		}),

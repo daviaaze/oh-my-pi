@@ -5,6 +5,7 @@
  * root manager to the child's agent id.
  */
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import { asyncJobExitCode } from "../async/job-history";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
@@ -145,9 +146,7 @@ export function inspectAsyncJob(
 	const job = manager.getJob(id);
 	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) return undefined;
 	const details = job.latestDetails;
-	const reported = typeof details?.exitCode === "number" ? details.exitCode : undefined;
-	// Bash reports only non-zero exits; a completed command exited 0.
-	const exitCode = reported ?? (job.type === "bash" && job.status === "completed" ? 0 : undefined);
+	const exitCode = asyncJobExitCode(job);
 	const output = job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
 	let transcript: string | undefined;
 	if (job.type === "task" && job.agentId !== undefined) {
