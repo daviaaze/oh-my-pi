@@ -461,7 +461,7 @@ import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-i
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
 import { JobLogReader, type JobLogSource, localJobLogSource } from "./job-log-reader";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
-import { showSheet } from "../ui/overlays/sheet";
+import { showPagedSheet, showSheet } from "../ui/overlays/sheet";
 import {
 	type BlockOptions,
 	type InputInterceptor,
@@ -6687,7 +6687,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					},
 				};
 		this.#jobLogReader = new JobLogReader(() => tick.set(tick.peek() + 1), logSource);
-		this.#jobsSheetHandle = showSheet(
+		this.#jobsSheetHandle = showPagedSheet(
 			this.shell,
 			JOBS_SHEET,
 			() =>

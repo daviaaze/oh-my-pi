@@ -33,6 +33,27 @@ export function showSheet(
 	});
 }
 
+/**
+ * `showSheet` for a screen too tall to sit over the transcript: Tern draws it in its sheet, a terminal as a
+ * full-screen page on the alternate screen (so no transcript text shows through), keys on the screen itself.
+ */
+export function showPagedSheet(
+	shell: Pick<Shell, "native" | "overlays">,
+	sheet: SheetAttributes,
+	screen: () => JSXNode,
+	options?: OverlayOptions,
+): OverlayHandle {
+	if (shell.native()) return showSheet(shell, sheet, screen, options);
+	return shell.overlays.show(
+		() => (
+			<overlay key="sheet-page" size="full" role="omp.app.screen" page={{}}>
+				{screen()}
+			</overlay>
+		),
+		{ ...options, focus: root => root.children()[0] ?? root },
+	);
+}
+
 /** A root role only terminal rows carry (their painter draws the screen); Tern gets the node bare in its sheet. */
 export function rowsRole(role: string): Accessor<string | undefined> {
 	return () => (nativeRendering() ? undefined : role);
