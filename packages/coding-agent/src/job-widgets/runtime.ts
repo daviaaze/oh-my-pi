@@ -8,8 +8,10 @@
  */
 import { LineMatcher } from "@oh-my-pi/pi-natives";
 import type {
+	JobWidgetAlert,
 	JobWidgetBlock,
 	JobWidgetHeadline,
+	JobWidgetPlotBlock,
 	JobWidgetSparkBlock,
 	JobWidgetState,
 	JobWidgetTrend,
@@ -18,13 +20,16 @@ import type {
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { formatWidgetNumber, formatWidgetTrend } from "./format";
+import type { HistorySample } from "./history";
 import {
 	type JobWidgetAgg,
+	type JobWidgetAlertSpec,
 	type JobWidgetBlockSpec,
 	type JobWidgetRule,
 	type JobWidgetSampleLines,
 	type JobWidgetSpec,
 	type JobWidgetValueRef,
+	jobWidgetAlertHolds,
 	MAX_TITLE_CHARS,
 	parseWidgetValue,
 	ruleFields,
@@ -320,6 +325,19 @@ export interface JobWidgetViewContext {
 	lineStage?: boolean;
 	/** A spec request is in flight. */
 	authoring: boolean;
+	/** Plot blocks drawn from the job's persisted history, by position in the spec's blocks; a plot without an entry is left out. */
+	plots?: ReadonlyMap<number, JobWidgetPlotBlock>;
+	/** Alerts that fired for the job so far. */
+	alerts?: readonly JobWidgetAlert[];
+}
+
+/** A spec alert whose condition held. */
+export interface JobWidgetAlertFired {
+	/** `field op value`, naming the rule across specs. */
+	rule: string;
+	message: string;
+	/** Time of the refresh that read the value. */
+	at: number;
 }
 
 /**
@@ -349,6 +367,13 @@ export class JobWidgetRuntime {
 	 * a matched line only repeats what the blocks already show.
 	 */
 	#lastUnmatchedLine: string | undefined;
+	/** The newest number each series read since {@link takeSamples}, by field and key. */
+	readonly #fresh = new Map<string, HistorySample>();
+	/** The spec's alerts by the field they watch. */
+	readonly #alertsByField = new Map<string, JobWidgetAlertSpec[]>();
+	/** Alerts whose condition held, oldest first, not yet taken; each spec alert at most once. */
+	#alertHits: JobWidgetAlertFired[] = [];
+	readonly #alertsFired = new Set<JobWidgetAlertSpec>();
 
 	constructor(
 		readonly spec: JobWidgetSpec | undefined,
@@ -362,6 +387,11 @@ export class JobWidgetRuntime {
 		for (const block of spec?.blocks ?? []) {
 			if (block.kind === "bars" && this.#keyLimits.has(block.field)) this.#keyLimits.set(block.field, MAX_BAR_ITEMS);
 		}
+		for (const alert of spec?.alerts ?? []) {
+			const field = this.#alertsByField.get(alert.field);
+			if (field) field.push(alert);
+			else this.#alertsByField.set(alert.field, [alert]);
+		}
 	}
 
 	/** Lines seen since the last match on a source some rule reads. */
@@ -372,6 +402,20 @@ export class JobWidgetRuntime {
 	/** Time of the newest match; `undefined` before the first. */
 	get lastMatchAt(): number | undefined {
 		return this.#lastMatchAt;
+	}
+
+	/** The newest number of each series read since the last call, to append to the job's history. */
+	takeSamples(): HistorySample[] {
+		const samples = [...this.#fresh.values()];
+		this.#fresh.clear();
+		return samples;
+	}
+
+	/** Alerts whose condition newly held since the last call, oldest first. */
+	takeAlerts(): JobWidgetAlertFired[] {
+		const hits = this.#alertHits;
+		this.#alertHits = [];
+		return hits;
 	}
 
 	/** Non-empty lines read across every source. */
@@ -619,6 +663,13 @@ export class JobWidgetRuntime {
 		}
 		pushMatch(series, value, text, line, t);
 		if (series !== field.all) pushMatch(field.all, value, text, line, t);
+		if (value === undefined) return;
+		this.#fresh.set(`${name}\u0000${key}`, { field: name, key, t, value });
+		for (const alert of this.#alertsByField.get(name) ?? []) {
+			if (this.#alertsFired.has(alert) || !jobWidgetAlertHolds(alert, value)) continue;
+			this.#alertsFired.add(alert);
+			this.#alertHits.push({ rule: `${alert.field} ${alert.op} ${alert.value}`, message: alert.message, at: t });
+		}
 	}
 
 	/** First and last lines per source, most active first, for the author and the dry run. */
@@ -642,6 +693,7 @@ export class JobWidgetRuntime {
 		const updatedAt = this.#lastMatchAt ?? this.#lastLineAt ?? this.startTime;
 		const spec = this.spec;
 		const lineStage = context.lineStage === true;
+		const alerts = context.alerts && context.alerts.length > 0 ? { alerts: [...context.alerts] } : {};
 		if (!spec) {
 			const stage = context.stage ?? (lineStage ? this.#lastLine() : undefined);
 			const state: JobWidgetState = context.authoring ? "authoring" : "fallback";
@@ -651,6 +703,7 @@ export class JobWidgetRuntime {
 				blocks: this.#fallbackBlocks(now),
 				state,
 				updatedAt,
+				...alerts,
 			};
 		}
 		const headline = spec.headline ? this.#headline(spec.headline, now) : undefined;
@@ -662,9 +715,12 @@ export class JobWidgetRuntime {
 			...(headline ? { headline } : {}),
 			...(stage ? { stage } : {}),
 			// A block with nothing to draw yet (no matches) is left out; the head row still shows.
-			blocks: spec.blocks.map(block => this.#block(block, now)).filter(hasData),
+			blocks: spec.blocks
+				.map((block, index) => (block.kind === "plot" ? context.plots?.get(index) : this.#block(block, now)))
+				.filter((block): block is JobWidgetBlock => block !== undefined && hasData(block)),
 			state: "live",
 			updatedAt,
+			...alerts,
 		};
 	}
 
@@ -742,7 +798,7 @@ export class JobWidgetRuntime {
 		return { text, ...(ref.label ? { label: ref.label } : {}), ...(trend ? { trend } : {}) };
 	}
 
-	#block(block: JobWidgetBlockSpec, now: number): JobWidgetBlock {
+	#block(block: Exclude<JobWidgetBlockSpec, { kind: "plot" }>, now: number): JobWidgetBlock {
 		switch (block.kind) {
 			case "spark":
 				return this.#spark(block);
@@ -889,6 +945,8 @@ function hasData(block: JobWidgetBlock): boolean {
 			return block.items.length > 0;
 		case "spark":
 			return block.values.length > 0;
+		case "plot":
+			return block.series.length > 0;
 		default:
 			return true;
 	}

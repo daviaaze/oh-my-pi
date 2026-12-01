@@ -11,6 +11,7 @@
 - `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
 - **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
 - `/jobs history [n]` lists the session's newest settled background jobs with duration, exit code and log file after their rows leave `/jobs`; the last 500 are kept in the session artifacts directory
+- Job widgets keep their numbers in a per-session `job-widget-series.jsonl` (capped at 5 MB) so a `plot` block draws several series from the job's start and a finished job's series survive eviction and session reload. A job's widget may carry `alerts` (`field`, `op`, `value`, `message`) when the user's intent states a threshold; the first time one holds, it shows under the widget's title and reaches the agent as an `async-notify` notice
 
 ### Changed
 

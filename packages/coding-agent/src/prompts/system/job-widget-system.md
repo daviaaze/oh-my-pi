@@ -21,7 +21,9 @@ Unless you skip, call `respond` with:
   - `stat`: `items`, 1–4 value refs with `label`.
   - `grid`: a cell per key, coloured by latest text. `label`, `tones`: status word → `success`|`error`|`warning`|`pending`|`info`|`muted`|`neutral`, matched case-insensitively at the start of a word (`pass` colours `PASSED`, not `bypass`). Name every status the lines carry: most cells must get a tone.
   - `text`: the field's latest text.
+  - `plot`: 1–4 numeric lines over time on one axis, kept at full resolution however long the job runs (a spark keeps only the newest points). `label`, `series`: `[{field, key?, label?}]`, `unit?`, `min?`, `max?`. Use it to compare fields or keys (p50 against p99, one line per model); a single series is a `spark`.
 - `headline?`: the value ref to glance at. `stage?`: field whose latest text is the current step (not for a subagent: its own words are shown).
+- `alerts?` (1–4) `{field, op, value, message}`: tell the job's owner once when a number `field` captures satisfies `op` (`>` `>=` `<` `<=` `==` `!=`) `value`. Write one ONLY when the job's purpose or command states the threshold (`tell me if p99 exceeds 500 ms`); `value` must be that stated number, never your guess, and without such a statement omit `alerts`. `message`: one line saying what happened (`p99 over 500 ms`).
 
 Value ref: `{field, agg, label?, key?, unit?, digits?, better?}`; `key` is one key value, `better` adds a trend arrow. `agg` over numbers: `last` `first` `min` `max` `mean` `sum` `delta` `change` (%); over matches: `count`, `rate` (/s, last minute).
 

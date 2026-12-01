@@ -10,9 +10,11 @@
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { formatWidgetNumber } from "../../../../job-widgets/format";
 import type {
 	JobWidgetBlock,
 	JobWidgetGridBlock,
+	JobWidgetPlotBlock,
 	JobWidgetSparkBlock,
 	JobWidgetView,
 } from "../../../../tools/details/job-widget";
@@ -39,6 +41,15 @@ const INDENT = "  ";
 const GAP = "  ";
 const DEFAULT_TONE: TspTone = "accent";
 const SPARK_LEVELS = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
+/** Cell rows of a plot; each cell is four dots tall. */
+const PLOT_ROWS = 3;
+/** Braille dot bit by `[x % 2][y % 4]` inside a cell. */
+const BRAILLE_BITS = [
+	[0x01, 0x02, 0x04, 0x40],
+	[0x08, 0x10, 0x20, 0x80],
+] as const;
+/** Colors of overlaid series, in order. */
+const PLOT_TONES: readonly TspTone[] = ["accent", "success", "warning", "info"];
 
 /** `values` squeezed into at most `cells` bucket means, newest last. */
 function fitSpark(values: readonly number[], cells: number): readonly number[] {
@@ -154,6 +165,72 @@ function gridRows(theme: Theme, block: JobWidgetGridBlock, width: number, labels
 	return [`${opening}${block.items.map(item => glyph(item.tone)).join(" ")}`];
 }
 
+/**
+ * A plot as rows: its caption, braille cells (2×4 dots each) with the series overlaid in their own colors and
+ * the value domain's ends at the right, then a legend with each series' latest value.
+ */
+function plotRows(theme: Theme, block: JobWidgetPlotBlock, width: number): string[] {
+	const caption = `${INDENT}${theme.fg("dim", plainLine(block.label))}`;
+	if (block.series.length === 0) return [caption, `${INDENT}${theme.fg("dim", "waiting for data")}`];
+	const top = formatWidgetNumber(block.max);
+	const bottom = formatWidgetNumber(block.min);
+	const side = Math.max(top.length, bottom.length);
+	const cells = Math.max(1, width - INDENT.length - GAP.length - side);
+	const dotsX = cells * 2;
+	const dotsY = PLOT_ROWS * 4;
+	const bits = new Uint8Array(cells * PLOT_ROWS);
+	const owner = new Uint8Array(cells * PLOT_ROWS);
+	const valueSpan = block.max - block.min;
+	const timeSpan = block.to - block.from;
+	block.series.forEach((series, index) => {
+		let previous: { x: number; y: number } | undefined;
+		series.values.forEach((value, point) => {
+			const x =
+				timeSpan > 0 ? Math.round(((series.times[point]! - block.from) / timeSpan) * (dotsX - 1)) : dotsX - 1;
+			const level = valueSpan > 0 ? Math.min(1, Math.max(0, (value - block.min) / valueSpan)) : 0;
+			const y = dotsY - 1 - Math.round(level * (dotsY - 1));
+			const fromX = previous?.x ?? x;
+			const fromY = previous?.y ?? y;
+			const steps = Math.max(Math.abs(x - fromX), Math.abs(y - fromY));
+			// Joins each point to the one before, so a sparse series still reads as a line.
+			for (let step = 0; step <= steps; step++) {
+				const share = steps === 0 ? 1 : step / steps;
+				const dotX = Math.round(fromX + (x - fromX) * share);
+				const dotY = Math.round(fromY + (y - fromY) * share);
+				const cell = (dotY >> 2) * cells + (dotX >> 1);
+				bits[cell] |= BRAILLE_BITS[dotX & 1]![dotY & 3]!;
+				owner[cell] = index;
+			}
+			previous = { x, y };
+		});
+	});
+	const rows = [caption];
+	for (let row = 0; row < PLOT_ROWS; row++) {
+		let line = INDENT;
+		for (let col = 0; col < cells; col++) {
+			const cell = row * cells + col;
+			line +=
+				bits[cell] === 0
+					? " "
+					: theme.fg(
+							toneColor(PLOT_TONES[owner[cell]! % PLOT_TONES.length]!),
+							String.fromCharCode(0x2800 + bits[cell]!),
+						);
+		}
+		const edge = row === 0 ? top : row === PLOT_ROWS - 1 ? bottom : "";
+		rows.push(`${line}${GAP}${theme.fg("dim", edge.padStart(side))}`);
+	}
+	rows.push(
+		`${INDENT}${block.series
+			.map(
+				(series, index) =>
+					`${theme.fg(toneColor(PLOT_TONES[index % PLOT_TONES.length]!), "●")} ${theme.fg("dim", plainLine(series.label))} ${theme.style("strong", plainLine(series.last))}`,
+			)
+			.join(GAP)}`,
+	);
+	return rows;
+}
+
 function blockRows(theme: Theme, block: JobWidgetBlock, width: number, labels: number): string[] {
 	switch (block.kind) {
 		case "spark":
@@ -203,6 +280,8 @@ function blockRows(theme: Theme, block: JobWidgetBlock, width: number, labels: n
 			return gridRows(theme, block, width, labels);
 		case "text":
 			return [`${INDENT}${theme.fg("dim", plainLine(block.text))}`];
+		case "plot":
+			return plotRows(theme, block, width);
 	}
 }
 
@@ -221,6 +300,8 @@ export function jobWidgetRows(theme: Theme, view: JobWidgetView, width: number):
 	const rows = [
 		headRow(stage ? `${title}${GAP}${theme.fg("muted", stage)}` : title, glance && glanceText(theme, glance), w),
 	];
+	for (const alert of view.alerts ?? [])
+		rows.push(`${INDENT}${theme.fg(toneColor("warning"), `⚠ ${plainLine(alert.message)}`)}`);
 	for (const block of view.blocks) rows.push(...blockRows(theme, block, w, labels));
 	return rows.map(row => truncate(row, w));
 }
