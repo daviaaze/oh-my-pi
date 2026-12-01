@@ -7666,6 +7666,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						session.cancelAsyncJob(id);
 						this.ui.requestRender();
 					},
+			focusAgent: id => void this.focusAgentSession(id),
 			close: () => this.#hideJobsSheet(),
 		});
 		this.#jobsSheetHandle = this.ui.showOverlay(sheet, { anchor: "center", width: "90%", maxHeight: "90%" });

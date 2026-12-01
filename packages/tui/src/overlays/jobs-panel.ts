@@ -71,6 +71,8 @@ export interface JobsSheetSource {
 	 * to stop them.
 	 */
 	cancel?(id: string): void;
+	/** Open the subagent a task job runs as the focused view; omitted when no subagent view applies. */
+	focusAgent?(agentId: string): void;
 	/** Dismiss the sheet. */
 	close(): void;
 }
@@ -104,6 +106,11 @@ const TYPE_ICON: Record<string, string> = { bash: "bash", task: "agent" };
 
 /** Output tail rows the terminal fallback shows under the selected job. */
 const FALLBACK_TAIL_LINES = 8;
+/** Log view rows in a terminal without the native surface, and the rows a page key moves. */
+const LOGS_ROWS = 20;
+const LOGS_PAGE = 10;
+/** Output pane height in the native log view. */
+const LOGS_NATIVE_HEIGHT = "40lines";
 
 /**
  * The jobs pill's sheet: a centred `lg` glass sheet titled Background jobs.
@@ -126,6 +133,10 @@ export class JobsSheet implements Component {
 	} as const;
 	readonly #source: JobsSheetSource;
 	#selectedId: string | undefined;
+	/** The log view (the output alone, tall and scrollable) is open instead of the job's facts and metrics. */
+	#logs = false;
+	/** Terminal log view: lines scrolled back from the tail; 0 follows it. */
+	#scroll = 0;
 	#native: { key: string; output: string | undefined; node: NativeNode } | undefined;
 	/** Fallback output tail, reused while the selected job's output is unchanged. */
 	#tail: { id: string; output: string; lines: readonly string[] } | undefined;
@@ -149,6 +160,7 @@ export class JobsSheet implements Component {
 				)
 				.join(","),
 			selected?.id,
+			this.#logs,
 			detail?.pids.join(" "),
 			detail?.exitCode,
 			detail?.artifactId,
@@ -165,7 +177,14 @@ export class JobsSheet implements Component {
 						{ role: "omp.jobs.split" },
 						[
 							node("col", { role: "omp.jobs.master" }, [describeJobList(rows, selected, now)], "master"),
-							describeDetail(selected, detail, now, cancellable),
+							describeDetail(
+								selected,
+								detail,
+								now,
+								cancellable,
+								selected.agentId !== undefined && this.#source.focusAgent !== undefined,
+								this.#logs,
+							),
 						],
 						"split",
 					),
@@ -201,6 +220,10 @@ export class JobsSheet implements Component {
 			);
 		}
 		const detail = selected && this.#source.inspect(selected.id);
+		if (detail && this.#logs && selected) {
+			lines.push(...this.#logLines(selected, detail, width));
+			return lines;
+		}
 		if (detail) {
 			const facts = compact([
 				detail.cwd && `cwd ${detail.cwd}`,
@@ -218,6 +241,32 @@ export class JobsSheet implements Component {
 				if (line) lines.push(truncateToWidth(`   ${line}`, width));
 			}
 		}
+		lines.push(
+			truncateToWidth(
+				` ↑↓ select · enter/l logs${selected?.agentId && this.#source.focusAgent ? " · f open agent" : ""} · x cancel · esc close`,
+				width,
+			),
+		);
+		return lines;
+	}
+
+	/** The full-height log view of the selected job: a window onto its output, following the tail at scroll 0. */
+	#logLines(job: JobsPanelJob, detail: JobsPanelDetail, width: number): string[] {
+		const all = (detail.output ?? "").trimEnd().split("\n");
+		const total = detail.output ? all.length : 0;
+		const maxScroll = Math.max(0, total - LOGS_ROWS);
+		this.#scroll = Math.min(this.#scroll, maxScroll);
+		const end = total - this.#scroll;
+		const start = Math.max(0, end - LOGS_ROWS);
+		const lines = [
+			truncateToWidth(
+				` ${job.type} · ${job.id} · ${job.status} · lines ${total === 0 ? 0 : start + 1}-${end}/${total}${this.#scroll === 0 && job.status === "running" ? " · following" : ""}`,
+				width,
+			),
+		];
+		if (total === 0) lines.push(job.status === "running" ? "   No output yet" : "   No output");
+		for (const line of all.slice(start, end)) lines.push(truncateToWidth(`   ${line}`, width));
+		lines.push(truncateToWidth(" ↑↓/pgup/pgdn scroll · home/end top/tail · l or esc back", width));
 		return lines;
 	}
 
@@ -226,17 +275,50 @@ export class JobsSheet implements Component {
 	}
 
 	handleInput(data: string): void {
+		if (this.#logs) {
+			if (matchesSelectCancel(data)) this.#logs = false;
+			else if (matchesSelectUp(data)) this.#scroll += 1;
+			else if (matchesSelectDown(data)) this.#scroll = Math.max(0, this.#scroll - 1);
+			else if (matchesKey(data, "pageUp")) this.#scroll += LOGS_PAGE;
+			else if (matchesKey(data, "pageDown")) this.#scroll = Math.max(0, this.#scroll - LOGS_PAGE);
+			else if (matchesKey(data, "home")) this.#scroll = Number.MAX_SAFE_INTEGER;
+			else if (matchesKey(data, "end")) this.#scroll = 0;
+			else if (matchesKey(data, "l")) this.#toggleLogs();
+			else if (matchesKey(data, "f")) this.#focusSelected();
+			else if (matchesKey(data, "x")) this.#cancelSelected();
+			return;
+		}
 		if (matchesSelectCancel(data)) this.#source.close();
 		else if (matchesSelectUp(data)) this.#move(-1);
 		else if (matchesSelectDown(data)) this.#move(1);
 		else if (matchesKey(data, "x")) this.#cancelSelected();
+		else if (matchesKey(data, "l") || matchesKey(data, "enter")) this.#toggleLogs();
+		else if (matchesKey(data, "f")) this.#focusSelected();
 	}
 
-	/** Clicks select a row; Close and Cancel job run what Esc and X run. */
+	/** Clicks select a row; Close, Cancel job, Logs and Open agent run what Esc, X, L and F run. */
 	handleNativeEvent(event: NativeUiEvent): void {
-		if (event.type === "select" || event.type === "activate") this.#selectedId = event.item;
-		else if (event.type === "action" && event.act === "close") this.#source.close();
+		if (event.type === "select" || event.type === "activate") {
+			this.#selectedId = event.item;
+			this.#scroll = 0;
+		} else if (event.type === "action" && event.act === "close") this.#source.close();
 		else if (event.type === "action" && event.act === "cancel") this.#cancelSelected();
+		else if (event.type === "action" && event.act === "logs") this.#toggleLogs();
+		else if (event.type === "action" && event.act === "focus") this.#focusSelected();
+	}
+
+	#toggleLogs(): void {
+		this.#logs = !this.#logs;
+		this.#scroll = 0;
+		this.#native = undefined;
+	}
+
+	/** Jump to the subagent a selected task job runs; the sheet closes so the agent's transcript shows. */
+	#focusSelected(): void {
+		const { selected } = this.#current();
+		if (!selected?.agentId || !this.#source.focusAgent) return;
+		this.#source.focusAgent(selected.agentId);
+		this.#source.close();
 	}
 
 	/**
@@ -384,6 +466,8 @@ function describeDetail(
 	detail: JobsPanelDetail | undefined,
 	nowMs: number,
 	cancellable: boolean,
+	canFocus: boolean,
+	logs: boolean,
 ): NativeNode {
 	const settled = job.status !== "running";
 	const exit = detail?.exitCode;
@@ -414,22 +498,29 @@ function describeDetail(
 				}),
 				text([span(`${job.type} · ${job.id}`, "mono")], { role: "omp.jobs.id", wrap: "none", truncate: "end" }),
 				node("spacer", { grow: 1 }),
+				canFocus && actionButton("Open agent", "focus", { keys: "f" }),
+				actionButton(logs ? "Details" : "Logs", "logs", { keys: "l" }),
 				cancellable && !settled && actionButton("Cancel job", "cancel", { keys: "x", tone: "error" }),
 			]),
 			{ role: "omp.jobs.status", gap: "sm", align: "center" },
 		),
-		command
-			? code(command, { lang: "bash", wrap: true, preview: { lines: 4 }, role: "omp.jobs.command" })
-			: text(job.label, { role: "omp.jobs.title", wrap: "word" }),
-		facts.length > 0 && node("kv", { items: facts, role: "omp.jobs.facts" }),
-		detail?.widget && node("col", { role: "omp.jobs.widget" }, [describeJobWidget(detail.widget)], "widget"),
+		!logs &&
+			(command
+				? code(command, { lang: "bash", wrap: true, preview: { lines: 4 }, role: "omp.jobs.command" })
+				: text(job.label, { role: "omp.jobs.title", wrap: "word" })),
+		!logs && facts.length > 0 && node("kv", { items: facts, role: "omp.jobs.facts" }),
+		!logs && detail?.widget && node("col", { role: "omp.jobs.widget" }, [describeJobWidget(detail.widget)], "widget"),
 		node(
 			"col",
 			{ role: "omp.jobs.out", gap: "sm" },
 			[
 				text("Output", { role: "omp.jobs.label" }),
 				detail?.output
-					? ansi(detail.output, { follow: !settled, role: "omp.jobs.output", max: { h: "16lines" } })
+					? ansi(detail.output, {
+							follow: !settled,
+							role: "omp.jobs.output",
+							max: { h: logs ? LOGS_NATIVE_HEIGHT : "16lines" },
+						})
 					: text(settled ? "No output" : "No output yet", { role: "omp.jobs.nooutput" }),
 			],
 			"out",

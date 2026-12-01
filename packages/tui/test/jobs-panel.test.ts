@@ -102,13 +102,13 @@ describe("JobsSheet", () => {
 	it("offers Cancel job and X only for a running job", () => {
 		const { sheet, source } = setup();
 		sheet.handleInput(DOWN);
-		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["cancel", "close"]);
+		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["logs", "cancel", "close"]);
 		sheet.handleInput("x");
 		expect(source.cancel).toHaveBeenCalledWith("bash-1");
 
 		sheet.handleInput(DOWN);
 		const root = sheet.describe(CX);
-		expect(byRole(root, "omp.btn").map(btn => btn.key)).toEqual(["close"]);
+		expect(byRole(root, "omp.btn").map(btn => btn.key)).toEqual(["logs", "close"]);
 		expect(prop(byRole(root, "omp.jobs.facts")[0], "items")).toContainEqual({
 			k: "Exit code",
 			v: [{ t: "1", s: "error" }],
@@ -156,12 +156,58 @@ describe("JobsSheet", () => {
 		// A focused subagent view only watches that agent's jobs (#14814).
 		const source: JobsSheetSource = { load: () => JOBS, inspect: (id: string) => DETAILS[id], close: vi.fn() };
 		const sheet = new JobsSheet(source);
-		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["close"]);
+		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["logs", "close"]);
 
 		sheet.handleInput(DOWN);
 		const lines = sheet.render(100).join("\n");
 		expect(lines).toContain("cargo test --workspace");
 		expect(lines).toContain("pid 41");
+	});
+
+	it("opens a scrollable log view: ↑ scrolls back from the tail, End follows again, Esc returns to the list", () => {
+		const output = `${Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join("\n")}\n`;
+		const source: JobsSheetSource = {
+			load: () => JOBS,
+			inspect: id => (id === "bash-1" ? { ...DETAILS["bash-1"]!, output } : DETAILS[id]),
+			close: vi.fn(),
+		};
+		const sheet = new JobsSheet(source);
+		sheet.handleInput(DOWN);
+		sheet.handleInput("l");
+		let lines = sheet.render(100).join("\n");
+		expect(lines).toContain("lines 31-50/50 · following");
+		expect(lines).not.toContain("pid 41");
+		sheet.handleInput(UP);
+		sheet.handleInput(UP);
+		lines = sheet.render(100).join("\n");
+		expect(lines).toContain("lines 29-48/50");
+		expect(lines).not.toContain("following");
+		sheet.handleInput("\x1b[H"); // Home
+		expect(sheet.render(100).join("\n")).toContain("lines 1-20/50");
+		sheet.handleInput("\x1b[F"); // End
+		expect(sheet.render(100).join("\n")).toContain("lines 31-50/50 · following");
+		sheet.handleInput("\x1b");
+		expect(source.close).not.toHaveBeenCalled();
+		expect(sheet.render(100).join("\n")).toContain("pid 41");
+		// The native pane swaps the facts for a taller output.
+		sheet.handleNativeEvent({ type: "action", key: "logs", act: "logs", mods: [] });
+		const root = sheet.describe(CX);
+		expect(byRole(root, "omp.jobs.facts")).toHaveLength(0);
+		expect(prop(byRole(root, "omp.jobs.output")[0], "max")).toEqual({ h: "40lines" });
+	});
+
+	it("opens the subagent a task job runs with F or Open agent, then closes", () => {
+		const focusAgent = vi.fn();
+		const source: JobsSheetSource = { load: () => JOBS, inspect: id => DETAILS[id], focusAgent, close: vi.fn() };
+		const sheet = new JobsSheet(source);
+		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["focus", "logs", "close"]);
+		sheet.handleInput("f");
+		expect(focusAgent).toHaveBeenCalledWith("CreditAudit");
+		expect(source.close).toHaveBeenCalledTimes(1);
+		sheet.handleInput(DOWN); // a bash job has no subagent
+		expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["logs", "close"]);
+		sheet.handleInput("f");
+		expect(focusAgent).toHaveBeenCalledTimes(1);
 	});
 
 	it("shows the selected job's widget above its output, natively and in the terminal fallback", async () => {
@@ -254,7 +300,7 @@ describe("JobsSheet", () => {
 		it("cancels only jobs the root owns", () => {
 			const { sheet, source } = treeSheet();
 			sheet.handleInput(DOWN); // task-sub, owned by Audit
-			expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["close"]);
+			expect(byRole(sheet.describe(CX), "omp.btn").map(btn => btn.key)).toEqual(["logs", "close"]);
 			sheet.handleInput("x");
 			sheet.handleNativeEvent({ type: "action", key: "cancel", act: "cancel", mods: [] });
 			expect(source.cancel).not.toHaveBeenCalled();
