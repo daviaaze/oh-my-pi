@@ -277,7 +277,6 @@ interface LogView {
 const NO_QUERY: LineState = { text: "", cursor: 0 };
 /** Marks the current match among the lines on screen. */
 const MATCH_MARK = "› ";
-const LOG_HINTS = "/ search · n/N match · m filter · space pause · end follow";
 
 /** Lines of `text` (a trailing newline ends the last one). */
 function logLines(text: string): string[] {
@@ -350,7 +349,6 @@ function logStatus(view: LogView): string {
 	if (text !== "") parts.push(matchLabel(view));
 	if (text !== "" && view.filter) parts.push("filtered");
 	if (view.paused) parts.push(view.fresh > 0 ? `paused, ${freshLabel(view)}` : "paused");
-	if (!view.typing) parts.push(LOG_HINTS);
 	return parts.join(" · ");
 }
 

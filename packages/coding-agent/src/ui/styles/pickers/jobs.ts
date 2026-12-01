@@ -97,8 +97,9 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	rows.push(rule);
 	const inner = Math.max(1, width - DETAIL_INDENT.length);
 	const indent = (line: string): string => truncate(`${DETAIL_INDENT}${line}`, width);
-	if (detail.log) rows.push(indent(theme.fg("accent", detail.log.status)));
-	else {
+	if (detail.log) {
+		if (detail.log.status) rows.push(indent(theme.fg("accent", detail.log.status)));
+	} else {
 		if (detail.caption) for (const line of wrap(detail.caption, inner)) rows.push(indent(theme.fg("muted", line)));
 		else if (detail.command !== undefined) {
 			const lines = replaceTabs(detail.command).split("\n");

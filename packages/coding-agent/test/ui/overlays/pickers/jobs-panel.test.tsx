@@ -534,9 +534,9 @@ test("the terminal sheet's log status carries the query, matches and pause", () 
 		expect(propOf(root, "term")).toMatchObject(status(/^\/t│ · match 1\/2 · paused$/));
 		press(root, "\r");
 		write("four\n");
-		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · paused, 1 new line · \/ search/));
+		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · paused, 1 new line$/));
 		press(root, "m");
-		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · filtered · paused, 1 new line/));
+		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · filtered · paused, 1 new line$/));
 	} finally {
 		dispose();
 	}
