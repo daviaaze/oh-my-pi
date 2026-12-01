@@ -199,7 +199,7 @@ describe("/jobs in the native terminal", () => {
 			await term.waitFor(screen => screen.join("\n").includes("deep probe"));
 			term.press("down");
 			await term.settle();
-			expect(term.screen().join("\n")).toMatch(/> .*running {2}bash .* deep probe/);
+			expect(term.screen().join("\n")).toMatch(/❯ .*bash .* deep probe/);
 			expect(session.inspectAsyncJob(deepId)).toMatchObject({ pids: [] });
 			term.press("escape");
 		} finally {

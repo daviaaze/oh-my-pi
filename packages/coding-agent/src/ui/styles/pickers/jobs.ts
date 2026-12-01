@@ -55,45 +55,75 @@ const DETAIL_INDENT = "   ";
 /** The widget never draws wider. */
 const WIDGET_MAX_WIDTH = 80;
 
+/** Status glyph key and color per job status. */
+const STATUS_LOOK: Record<string, { symbol: string; color: "accent" | "success" | "error" | "muted" }> = {
+	running: { symbol: "status.running", color: "accent" },
+	completed: { symbol: "status.success", color: "success" },
+	failed: { symbol: "status.error", color: "error" },
+	cancelled: { symbol: "status.warning", color: "muted" },
+};
+
 defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	const term = termOf<JobsSheetTerm>(node);
 	const width = cx.width;
 	const theme = cx.theme;
-	const rows = [truncate(` Background jobs · ${term.running ?? 0} running`, width)];
+	const rule = theme.fg("border", theme.symbols.box.horizontal.repeat(Math.max(0, width)));
+	const sep = theme.symbols.symbol("sep.dot");
+	const hint = (text: string): string => truncate(` ${theme.fg("dim", text)}`, width);
+	const header = ` ${theme.style("strong", theme.fg("accent", "Background jobs"))}${theme.fg("muted", `${sep}${term.running ?? 0} running`)}`;
+	const rows = [truncate(header, width), rule];
 	const entries = term.rows ?? [];
 	if (entries.length === 0) {
-		rows.push(truncate(" No background jobs", width));
+		rows.push(truncate(` ${theme.fg("muted", "No background jobs")}`, width), rule, hint("esc close"));
 		return { rows };
 	}
 	let jobIndex = 0;
 	for (const entry of entries) {
-		const guide = jobTreeGuide(entry.place, theme.symbols);
+		const guide = theme.fg("dim", jobTreeGuide(entry.place, theme.symbols));
 		if (entry.kind === "agent") {
-			rows.push(truncate(`  ${guide}${entry.label}`, width));
+			rows.push(truncate(`  ${guide}${theme.style("strong", entry.label)}`, width));
 			continue;
 		}
-		const marker = jobIndex++ === term.selected ? "> " : "  ";
-		rows.push(truncate(`${marker}${guide}${entry.status}  ${entry.type} ${entry.age}  ${entry.label}`, width));
+		const selected = jobIndex++ === term.selected;
+		const look = STATUS_LOOK[entry.status] ?? STATUS_LOOK.running!;
+		const icon = theme.fg(look.color, theme.symbols.symbol(look.symbol));
+		const marker = selected ? theme.fg("accent", `${theme.symbols.symbol("nav.cursor")} `) : "  ";
+		const label = selected ? theme.style("strong", entry.label) : entry.label;
+		const meta = theme.fg("muted", `${entry.type} ${entry.age}`);
+		rows.push(truncate(`${marker}${guide}${icon} ${meta}  ${label}`, width));
 	}
 	const detail = term.detail;
 	if (!detail) return { rows };
+	rows.push(rule);
 	const inner = Math.max(1, width - DETAIL_INDENT.length);
 	const indent = (line: string): string => truncate(`${DETAIL_INDENT}${line}`, width);
-	if (detail.log) rows.push(indent(detail.log.status));
+	if (detail.log) rows.push(indent(theme.fg("accent", detail.log.status)));
 	else {
 		if (detail.caption) for (const line of wrap(detail.caption, inner)) rows.push(indent(theme.fg("muted", line)));
 		else if (detail.command !== undefined) {
 			const lines = replaceTabs(detail.command).split("\n");
 			for (const line of lines.slice(0, COMMAND_LINES)) rows.push(indent(line));
-			if (lines.length > COMMAND_LINES) rows.push(indent(`… ${lines.length - COMMAND_LINES} more command lines`));
+			if (lines.length > COMMAND_LINES)
+				rows.push(indent(theme.fg("muted", `… ${lines.length - COMMAND_LINES} more command lines`)));
 		}
-		if (detail.facts) rows.push(indent(detail.facts));
+		if (detail.facts) rows.push(indent(theme.fg("dim", detail.facts)));
 		if (detail.widget)
 			for (const line of jobWidgetRows(theme, detail.widget, Math.min(inner, WIDGET_MAX_WIDTH)))
 				rows.push(indent(line));
 	}
 	const output = (detail.output ?? "").replace(/\n+$/, "");
 	const shownLines = detail.log ? JOBS_LOG_LINES : OUTPUT_TAIL_LINES;
-	if (output) for (const line of output.split("\n").slice(-shownLines)) rows.push(indent(replaceTabs(line)));
+	if (output) {
+		if (!detail.log) rows.push(indent(theme.fg("border", `${theme.symbols.box.horizontal.repeat(3)} output`)));
+		for (const line of output.split("\n").slice(-shownLines)) rows.push(indent(replaceTabs(line)));
+	}
+	rows.push(rule);
+	rows.push(
+		hint(
+			detail.log
+				? "↑↓ scroll · / search · n/N next · m filter · space pause · end follow · l/esc back"
+				: "↑↓ select · l logs · f open agent · x cancel · esc close",
+		),
+	);
 	return { rows };
 });

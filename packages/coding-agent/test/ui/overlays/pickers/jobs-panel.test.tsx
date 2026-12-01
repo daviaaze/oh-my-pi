@@ -181,24 +181,29 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 		const theme = currentTheme();
 		const env = staticEnvironment(theme);
 		const last = theme.symbols.symbol("tree.last");
-		const groupRows = () => paintNode(env, root, 80).rows.slice(3, 7);
+		const at = `${theme.symbols.symbol("nav.cursor")} `;
+		const run = theme.symbols.symbol("status.running");
+		const groupRows = () =>
+			paintNode(env, root, 80)
+				.rows.slice(4, 8)
+				.map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
 		expect(groupRows()).toEqual([
-			`> ${last} running  bash 1.0s  sort ledger`,
+			`${at}${last} ${run} bash 1.0s  sort ledger`,
 			"  Verify",
-			`  ${last} running  bash 7.0s  check diff`,
-			"  running  bash 10.0s  run suite",
+			`  ${last} ${run} bash 7.0s  check diff`,
+			`  ${run} bash 10.0s  run suite`,
 		]);
 
 		bubbleKey([root], keyFromRaw("\x1b[B"));
 		expect(groupRows()).toEqual([
-			`  ${last} running  bash 1.0s  sort ledger`,
+			`  ${last} ${run} bash 1.0s  sort ledger`,
 			"  Verify",
-			`> ${last} running  bash 7.0s  check diff`,
-			"  running  bash 10.0s  run suite",
+			`${at}${last} ${run} bash 7.0s  check diff`,
+			`  ${run} bash 10.0s  run suite`,
 		]);
 
 		expect(bubbleEvent(pathTo([root], list()), { type: "activate", key: LIST_PATH, item: "main" })).toBe(true);
-		expect(groupRows()[3]).toBe("> running  bash 10.0s  run suite");
+		expect(groupRows()[3]).toBe(`${at}${run} bash 10.0s  run suite`);
 		bubbleKey([root], keyFromRaw("x"));
 		expect(cancelled).toEqual(["main"]);
 	});
