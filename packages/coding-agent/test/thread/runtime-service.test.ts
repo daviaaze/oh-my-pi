@@ -217,6 +217,23 @@ describe("runtime thread services: async jobs", () => {
 		expect(job.process?.pids()).toEqual([]);
 	});
 
+	it("serves the spilled log of a worker-registered job from main and back to the worker", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		const file = path.join(tmp, "worker-job.log");
+		fs.writeFileSync(file, "spilled output\n");
+		const id = await probe("register", manager, "Worker", true, file);
+		if (typeof id !== "string") throw new Error("register returned no id");
+		await probe("finish", id, "done");
+		// The body's last feed delta, applied ahead of the result, carries the spill path to main's row.
+		await manager.getJob(id)?.promise;
+
+		const expected = { text: "spilled output\n", size: 15, truncatedHead: false };
+		expect(manager.getJob(id)?.process?.logPath?.()).toBe(file);
+		expect(await manager.readJobLog(id, { maxBytes: 1024 })).toEqual(expected);
+		expect(await probe("readLog", manager, id)).toEqual(expected);
+	});
+
 	it("dead-letters a dead worker's owned deliveries instead of calling its closed sink", async () => {
 		const manager = newManager();
 		const probe = await startWorker();

@@ -9,6 +9,7 @@ import { IrcBus } from "../irc/bus";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 import { appendJobHistory } from "./job-history";
+import { type JobLogChunk, type JobLogRange, readLogRange } from "./job-log";
 
 const DELIVERY_RETRY_BASE_MS = 500;
 const DELIVERY_RETRY_MAX_MS = 30_000;
@@ -462,6 +463,8 @@ export interface AsyncJobManagerApi {
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
 	isDeliverySuperseded(jobId: string): boolean;
+	/** Bytes of the job's spilled output (see {@link AsyncJobProcess.logPath}); rejects with {@link AsyncJobError} when it has none or the file is unreadable. */
+	readJobLog(jobId: string, range: JobLogRange): Promise<JobLogChunk>;
 }
 
 /** Trimmed, non-empty job ids from caller input, each once in first-seen order. */
@@ -826,6 +829,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	getJob(id: string): AsyncJob | undefined {
 		return this.#jobs.get(id);
+	}
+
+	/**
+	 * Bytes of a job's spilled output (see {@link AsyncJobProcess.logPath}), read from the file here, so a
+	 * viewer on another thread or host reads it through the manager that owns the file.
+	 * Rejects with {@link AsyncJobError} for an unknown job, one without a log, or an unreadable file.
+	 */
+	async readJobLog(jobId: string, range: JobLogRange): Promise<JobLogChunk> {
+		const path = this.#jobs.get(jobId)?.process?.logPath?.();
+		if (!path) throw new AsyncJobError(`Job ${jobId} has no log`);
+		try {
+			return await readLogRange(path, range);
+		} catch (error) {
+			throw new AsyncJobError(
+				`Cannot read the log of job ${jobId}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
 
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
