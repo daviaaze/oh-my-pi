@@ -204,6 +204,62 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 	});
 });
 
+function mountPanel(source: JobsPanelSource, selected: string): { root: UiNode; dispose: () => void } {
+	let root: UiNode | undefined;
+	let stop = (): void => {};
+	createRoot(dispose => {
+		stop = dispose;
+		root = resolveChildren(<JobsPanel source={source} selected={selected} now={() => NOW} />)()[0];
+	});
+	if (!root) throw new Error("missing jobs panel");
+	return { root, dispose: stop };
+}
+
+const outputHeight = (root: UiNode): unknown => describeTree(root, staticEnvironment(currentTheme()));
+
+test("l toggles the tall log view (Esc steps back before closing); f opens the task's subagent", () => {
+	const focused: string[] = [];
+	let closed = 0;
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: id => ({ pids: [], cwd: "/work", output: `${id} output\n` }),
+		focusAgent: id => void focused.push(id),
+		close: () => void closed++,
+	};
+	const { root, dispose } = mountPanel(source, "task-1");
+	try {
+		const before = JSON.stringify(outputHeight(root));
+		expect(before).toContain("16lines");
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).toContain("40lines");
+		bubbleKey([root], keyFromRaw("\x1b"));
+		expect(closed).toBe(0);
+		expect(JSON.stringify(outputHeight(root))).toContain("16lines");
+		bubbleKey([root], keyFromRaw("f"));
+		expect(focused).toEqual(["CreditAudit"]);
+		expect(closed).toBe(1);
+	} finally {
+		dispose();
+	}
+});
+
+test("f does nothing on a job without a subagent", () => {
+	const focused: string[] = [];
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => undefined,
+		focusAgent: id => void focused.push(id),
+		close() {},
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		bubbleKey([root], keyFromRaw("f"));
+		expect(focused).toEqual([]);
+	} finally {
+		dispose();
+	}
+});
+
 const LONG_COMMAND = Array.from({ length: 40 }, (_, i) => `echo step ${i} && sleep 1`).join("\n");
 const DETAILS: Record<string, JobsPanelDetail> = {
 	"task-1": { cwd: "/work", pids: [], widget: modelEval },
