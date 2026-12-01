@@ -26,6 +26,11 @@ export const JOB_WIDGET_AGGS: readonly JobWidgetAgg[] = [
 	"change",
 ];
 
+/** How an alert compares a field's value with its threshold. */
+export type JobWidgetAlertOp = ">" | ">=" | "<" | "<=" | "==" | "!=";
+
+export const JOB_WIDGET_ALERT_OPS: readonly JobWidgetAlertOp[] = [">", ">=", "<", "<=", "==", "!="];
+
 export const JOB_WIDGET_TONES: readonly TspTone[] = [
 	"neutral",
 	"accent",
@@ -134,13 +139,63 @@ export interface JobWidgetTextSpec {
 	field: string;
 }
 
+/** One line of a {@link JobWidgetPlotSpec}: a field, or one key of it. */
+export interface JobWidgetPlotSeriesSpec {
+	field: string;
+	key?: string;
+	/** The line's name; the key, else the field, when absent. */
+	label?: string;
+}
+
+/** Several fields (or keys of one) overlaid over time, drawn from the job's persisted history. */
+export interface JobWidgetPlotSpec {
+	kind: "plot";
+	label: string;
+	/** 1–4. */
+	series: JobWidgetPlotSeriesSpec[];
+	unit?: string;
+	min?: number;
+	max?: number;
+}
+
 export type JobWidgetBlockSpec =
 	| JobWidgetSparkSpec
 	| JobWidgetBarsSpec
 	| JobWidgetMeterSpec
 	| JobWidgetStatSpec
 	| JobWidgetGridSpec
-	| JobWidgetTextSpec;
+	| JobWidgetTextSpec
+	| JobWidgetPlotSpec;
+
+/**
+ * A threshold the user's intent states: once any number the field captures
+ * satisfies `op value`, the job's owner is told `message`. Fires once per job.
+ */
+export interface JobWidgetAlertSpec {
+	field: string;
+	op: JobWidgetAlertOp;
+	value: number;
+	/** One line telling what happened, ≤ 120 chars. */
+	message: string;
+}
+
+/** Whether `number op threshold` holds. */
+export function jobWidgetAlertHolds(alert: JobWidgetAlertSpec, number: number): boolean {
+	switch (alert.op) {
+		case ">":
+			return number > alert.value;
+		case ">=":
+			return number >= alert.value;
+		case "<":
+			return number < alert.value;
+		case "<=":
+			return number <= alert.value;
+		case "==":
+			return number === alert.value;
+		case "!=":
+			return number !== alert.value;
+	}
+}
 
 export interface JobWidgetSpec {
 	/** What is watched, ≤ 48 chars. */
@@ -152,12 +207,18 @@ export interface JobWidgetSpec {
 	headline?: JobWidgetValueRef & { label?: string };
 	/** Field whose latest captured text is the stage line. */
 	stage?: string;
+	/** 1–4, only when the job's intent states a threshold. */
+	alerts?: JobWidgetAlertSpec[];
 }
 
 export const MAX_TITLE_CHARS = 48;
 export const MAX_RULES = 12;
 export const MAX_BLOCKS = 4;
 export const MAX_STAT_ITEMS = 4;
+export const MAX_PLOT_SERIES = 4;
+export const MAX_ALERTS = 4;
+const MAX_ALERT_CHARS = 120;
+
 const MAX_PATTERN_CHARS = 400;
 const MAX_LABEL_CHARS = 48;
 const MAX_UNIT_CHARS = 12;
@@ -213,7 +274,7 @@ export const JOB_WIDGET_SPEC_SCHEMA: Record<string, unknown> = {
 				type: "object",
 				required: ["kind"],
 				properties: {
-					kind: { enum: ["spark", "bars", "meter", "stat", "grid", "text"] },
+					kind: { enum: ["spark", "bars", "meter", "stat", "grid", "text", "plot"] },
 					field: STRING,
 					label: STRING,
 					key: STRING,
@@ -227,11 +288,27 @@ export const JOB_WIDGET_SPEC_SCHEMA: Record<string, unknown> = {
 					total: { anyOf: [NUMBER, VALUE_REF_SCHEMA] },
 					items: { type: "array", items: VALUE_REF_SCHEMA },
 					tones: { type: "object", additionalProperties: { enum: JOB_WIDGET_TONES } },
+					series: {
+						type: "array",
+						items: {
+							type: "object",
+							required: ["field"],
+							properties: { field: STRING, key: STRING, label: STRING },
+						},
+					},
 				},
 			},
 		},
 		headline: VALUE_REF_SCHEMA,
 		stage: STRING,
+		alerts: {
+			type: "array",
+			items: {
+				type: "object",
+				required: ["field", "op", "value", "message"],
+				properties: { field: STRING, op: { enum: JOB_WIDGET_ALERT_OPS }, value: NUMBER, message: STRING },
+			},
+		},
 	},
 };
 
@@ -381,6 +458,13 @@ function checkStatedNumbers(
 		} else if (block.kind === "spark" && block.target !== undefined && !stated.has(block.target)) {
 			errors.push(
 				`${where}.target: ${block.target} appears nowhere in the job or its output; set a target only when the job states one`,
+			);
+		}
+	});
+	spec.alerts?.forEach((alert, index) => {
+		if (!stated.has(alert.value) && !stated.has(Math.abs(alert.value))) {
+			errors.push(
+				`alerts[${index}].value: ${alert.value} appears nowhere in the job or its output; set an alert only when the job's intent states a threshold`,
 			);
 		}
 	});
@@ -539,6 +623,7 @@ function checkReferences(spec: JobWidgetSpec, errors: string[]): Map<string, str
 	});
 	if (spec.headline) checkRef("headline", spec.headline);
 	if (spec.stage) checkField("stage", spec.stage, undefined);
+	spec.alerts?.forEach((alert, index) => checkField(`alerts[${index}]`, alert.field, "last"));
 	spec.blocks.forEach((block, index) => {
 		const where = `blocks[${index}] (${block.kind})`;
 		switch (block.kind) {
@@ -562,6 +647,11 @@ function checkReferences(spec: JobWidgetSpec, errors: string[]): Map<string, str
 				break;
 			case "text":
 				checkField(where, block.field, undefined);
+				break;
+			case "plot":
+				block.series.forEach((entry, seriesIndex) =>
+					checkField(`${where}.series[${seriesIndex}]`, entry.field, "last", entry.key),
+				);
 				break;
 		}
 	});
@@ -591,14 +681,21 @@ function parseSpec(value: unknown, errors: string[]): JobWidgetSpec | undefined 
 		if (ref) headline = label ? { ...ref, label } : ref;
 	}
 	const stage = value.stage === undefined ? undefined : fieldName(value.stage, "stage", errors);
+	const alerts =
+		value.alerts === undefined
+			? undefined
+			: list(value.alerts, "alerts", errors, 0, MAX_ALERTS)?.map((alert, index) =>
+					parseAlert(alert, `alerts[${index}]`, errors),
+				);
 	if (errors.length > 0 || title === undefined || !rules || !blocks) return undefined;
-	if (rules.some(rule => !rule) || blocks.some(block => !block)) return undefined;
+	if (rules.some(rule => !rule) || blocks.some(block => !block) || alerts?.some(alert => !alert)) return undefined;
 	return {
 		title,
 		rules: rules as JobWidgetRule[],
 		blocks: blocks as JobWidgetBlockSpec[],
 		...(headline ? { headline } : {}),
 		...(stage ? { stage } : {}),
+		...(alerts && alerts.length > 0 ? { alerts: alerts as JobWidgetAlertSpec[] } : {}),
 	};
 }
 
@@ -770,14 +867,59 @@ function parseBlock(value: unknown, where: string, errors: string[]): JobWidgetB
 			block = { kind: "grid", field: field(), label: label(), tones };
 			break;
 		}
+		case "plot": {
+			const series =
+				list(value.series, `${where}.series`, errors, 1, MAX_PLOT_SERIES)?.map((entry, index) => {
+					const at = `${where}.series[${index}]`;
+					if (!isRecord(entry)) {
+						errors.push(`${at}: expected an object`);
+						return undefined;
+					}
+					const seriesField = fieldName(entry.field, `${at}.field`, errors);
+					const key = str(entry.key, `${at}.key`, errors, { max: 120 });
+					const seriesLabel = str(entry.label, `${at}.label`, errors, { cut: MAX_LABEL_CHARS });
+					if (seriesField === undefined) return undefined;
+					return {
+						field: seriesField,
+						...optional(key, "key"),
+						...optional(seriesLabel, "label"),
+					};
+				}) ?? [];
+			block = {
+				kind: "plot",
+				label: label(),
+				series: series.filter(entry => entry !== undefined),
+				...optional(unit(), "unit"),
+				...optional(num(value.min, `${where}.min`, errors), "min"),
+				...optional(num(value.max, `${where}.max`, errors), "max"),
+			};
+			break;
+		}
 		case "text":
 			block = { kind: "text", field: field() };
 			break;
 		default:
-			errors.push(`${where}.kind: expected spark, bars, meter, stat, grid or text`);
+			errors.push(`${where}.kind: expected spark, bars, meter, stat, grid, text or plot`);
 			return undefined;
 	}
 	return errors.length === before ? block : undefined;
+}
+
+function parseAlert(value: unknown, where: string, errors: string[]): JobWidgetAlertSpec | undefined {
+	if (!isRecord(value)) {
+		errors.push(`${where}: expected an object`);
+		return undefined;
+	}
+	const field = fieldName(value.field, `${where}.field`, errors);
+	const op = JOB_WIDGET_ALERT_OPS.find(candidate => candidate === value.op);
+	if (op === undefined) errors.push(`${where}.op: expected one of ${JOB_WIDGET_ALERT_OPS.join(" ")}`);
+	const threshold = num(value.value, `${where}.value`, errors);
+	if (threshold === undefined && (value.value === undefined || value.value === null)) {
+		errors.push(`${where}.value: required`);
+	}
+	const message = str(value.message, `${where}.message`, errors, { cut: MAX_ALERT_CHARS, required: true });
+	if (field === undefined || op === undefined || threshold === undefined || message === undefined) return undefined;
+	return { field, op, value: threshold, message };
 }
 
 function list(value: unknown, where: string, errors: string[], min: number, max: number): unknown[] | undefined {
