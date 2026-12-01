@@ -100,6 +100,8 @@ export interface JobsPanelDetail {
 	readonly artifactId?: string;
 	/** File the full output spills to once it outgrows `output`. */
 	readonly logPath?: string;
+	/** A task job's subagent transcript (bounded); shown as the job's output in place of its progress text. */
+	readonly transcript?: string;
 	readonly widget?: JobWidgetView;
 	/** The command's shell trace: the command is drawn as its steps, the running one marked. */
 	readonly trace?: ShellTrace;
@@ -204,7 +206,7 @@ function outputSources(detail: JobsPanelDetail | undefined, running: boolean, fu
 	const own: OutputSource = {
 		id: OWN_OUTPUT,
 		label: "Output",
-		text: full ?? detail?.output ?? "",
+		text: full ?? detail?.transcript ?? detail?.output ?? "",
 		open: running,
 		modified: detail?.outputModified,
 	};

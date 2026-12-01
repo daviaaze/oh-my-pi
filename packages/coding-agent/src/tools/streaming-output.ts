@@ -928,6 +928,9 @@ export class TailBuffer {
 // OutputSink — line-buffered output with file spill support
 // =============================================================================
 
+/** How long after a spill-file write the file is flushed to disk. */
+const ARTIFACT_FLUSH_MS = 250;
+
 /** Captures bounded inline output while optionally preserving a full artifact. */
 export class OutputSink {
 	#buffer = "";
@@ -1000,6 +1003,7 @@ export class OutputSink {
 	#artifactTailIncomingBytes = 0;
 	/** Bytes the cap dropped from the artifact middle, recorded when the tail is flushed. */
 	#artifactElidedBytes = 0;
+	#artifactFlushTimer: Timer | undefined;
 	constructor(options?: OutputSinkOptions) {
 		const {
 			allocateArtifact,
@@ -1419,6 +1423,17 @@ export class OutputSink {
 				);
 				writes.add(pending);
 			}
+			// Bun's writer buffers until it fills: flush shortly after the last write so a reader of the file
+			// (the jobs sheet's scrollback) never lags a quiet running command by a whole buffer.
+			if (!this.#artifactFlushTimer) {
+				const file = this.#file;
+				this.#artifactFlushTimer = setTimeout(() => {
+					this.#artifactFlushTimer = undefined;
+					if (this.#finalized || this.#artifactError) return;
+					void Promise.resolve(file.sink.flush()).catch(() => this.#recordArtifactError("flush"));
+				}, ARTIFACT_FLUSH_MS);
+				this.#artifactFlushTimer.unref();
+			}
 		} catch {
 			this.#recordArtifactError(operation);
 		}
@@ -1693,6 +1708,8 @@ export class OutputSink {
 	#finalizeFile(): Promise<void> {
 		if (this.#fileFinalization) return this.#fileFinalization;
 		this.#finalized = true;
+		clearTimeout(this.#artifactFlushTimer);
+		this.#artifactFlushTimer = undefined;
 		return (this.#fileFinalization = this.#closeFile());
 	}
 
