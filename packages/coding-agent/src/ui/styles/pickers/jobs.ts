@@ -28,8 +28,10 @@ export interface JobsTermDetail {
 	/** `cwd … · pid … · exit … · local://….log`. */
 	readonly facts: string;
 	readonly widget?: JobWidgetView;
-	/** The shown output's text. */
+	/** The shown output's text (in the log view: the window of lines on screen). */
 	readonly output?: string;
+	/** The log view: the output alone, tall, under `status` (query, matches, pause). */
+	readonly log?: { readonly status: string };
 }
 
 /** The sheet's term facts. */
@@ -46,6 +48,8 @@ export type JobsSheetTerm = {
 const COMMAND_LINES = 12;
 /** Output lines shown from its end. */
 const OUTPUT_TAIL_LINES = 8;
+/** Output lines the log view shows: the window the panel cuts from the whole output. */
+export const JOBS_LOG_LINES = 40;
 /** Detail rows are indented under the list. */
 const DETAIL_INDENT = "   ";
 /** The widget never draws wider. */
@@ -75,17 +79,21 @@ defineRolePainter("col", "omp.jobs.sheet", (node, cx): Block => {
 	if (!detail) return { rows };
 	const inner = Math.max(1, width - DETAIL_INDENT.length);
 	const indent = (line: string): string => truncate(`${DETAIL_INDENT}${line}`, width);
-	if (detail.caption) for (const line of wrap(detail.caption, inner)) rows.push(indent(theme.fg("muted", line)));
-	else if (detail.command !== undefined) {
-		const lines = replaceTabs(detail.command).split("\n");
-		for (const line of lines.slice(0, COMMAND_LINES)) rows.push(indent(line));
-		if (lines.length > COMMAND_LINES) rows.push(indent(`… ${lines.length - COMMAND_LINES} more command lines`));
+	if (detail.log) rows.push(indent(detail.log.status));
+	else {
+		if (detail.caption) for (const line of wrap(detail.caption, inner)) rows.push(indent(theme.fg("muted", line)));
+		else if (detail.command !== undefined) {
+			const lines = replaceTabs(detail.command).split("\n");
+			for (const line of lines.slice(0, COMMAND_LINES)) rows.push(indent(line));
+			if (lines.length > COMMAND_LINES) rows.push(indent(`… ${lines.length - COMMAND_LINES} more command lines`));
+		}
+		if (detail.facts) rows.push(indent(detail.facts));
+		if (detail.widget)
+			for (const line of jobWidgetRows(theme, detail.widget, Math.min(inner, WIDGET_MAX_WIDTH)))
+				rows.push(indent(line));
 	}
-	if (detail.facts) rows.push(indent(detail.facts));
-	if (detail.widget)
-		for (const line of jobWidgetRows(theme, detail.widget, Math.min(inner, WIDGET_MAX_WIDTH)))
-			rows.push(indent(line));
 	const output = (detail.output ?? "").replace(/\n+$/, "");
-	if (output) for (const line of output.split("\n").slice(-OUTPUT_TAIL_LINES)) rows.push(indent(replaceTabs(line)));
+	const shownLines = detail.log ? JOBS_LOG_LINES : OUTPUT_TAIL_LINES;
+	if (output) for (const line of output.split("\n").slice(-shownLines)) rows.push(indent(replaceTabs(line)));
 	return { rows };
 });
