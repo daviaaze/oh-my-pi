@@ -4,7 +4,7 @@
  * the main thread's mirror of a worker-homed session, which scopes the same
  * root manager to the child's agent id.
  */
-import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import { type AsyncJob, AsyncJobError, type AsyncJobManagerApi, type JobLogChunk, type JobLogRange } from "../async";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
@@ -155,6 +155,24 @@ export function inspectAsyncJob(
 		trace: job.process?.trace?.(),
 		streams: job.process?.streams && nativeShellStreams(job.process.streams),
 	};
+}
+
+/**
+ * Bytes of the spilled output of one job in `rootId`'s tree (see {@link inspectAsyncJob}), read by the
+ * host that owns its log, so `AsyncJobInspection.logPath` need not be readable here. Rejects with
+ * `AsyncJobError` when the job is unknown, outside the tree, evicted, has no log, or its file is unreadable.
+ */
+export function readAsyncJobLog(
+	manager: AsyncJobManagerApi,
+	rootId: string | undefined,
+	id: string,
+	range: JobLogRange,
+): Promise<JobLogChunk> {
+	const job = manager.getJob(id);
+	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) {
+		return Promise.reject(new AsyncJobError(`Job ${id} not found`));
+	}
+	return manager.readJobLog(id, range);
 }
 
 /** A listed job by id, under the owner scope of {@link asyncJobSnapshot}. */

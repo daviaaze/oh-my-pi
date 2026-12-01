@@ -64,7 +64,7 @@ function bus(value: unknown): EventBus | undefined {
 	return value;
 }
 
-function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boolean): string {
+function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boolean, logPath?: string): string {
 	const entry: Body = { finish: Promise.withResolvers() };
 	const tap = withInputs ? new TextTap("out", "fixture output") : undefined;
 	entry.tap = tap;
@@ -88,7 +88,12 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 			ownerId,
 			...(tap
 				? {
-						process: { command: "fixture --run", cwd: "/fixture", pids: () => [4242] },
+						process: {
+							command: "fixture --run",
+							cwd: "/fixture",
+							pids: () => [4242],
+							...(logPath ? { logPath: () => logPath } : {}),
+						},
 						widgetInputs: {
 							sources: () => [tap],
 							brief: () => ({ kind: "bash" as const, command: "fixture --run" }),
@@ -106,7 +111,14 @@ const probe: RuntimeProbe = async (op, ...args) => {
 		case "noop":
 			return true;
 		case "register":
-			return registerBody(manager(args[0]), String(args[1]), args[2] === true);
+			return registerBody(
+				manager(args[0]),
+				String(args[1]),
+				args[2] === true,
+				typeof args[3] === "string" ? args[3] : undefined,
+			);
+		case "readLog":
+			return await manager(args[0]).readJobLog(String(args[1]), { maxBytes: 1024 });
 		case "progress":
 			await body(args[0]).report?.(String(args[1]), typeof args[2] === "string" ? args[2] : undefined);
 			return true;
