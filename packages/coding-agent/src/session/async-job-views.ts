@@ -10,6 +10,13 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJobTree } from "./agent-session-types";
+import { renderTranscriptMessages } from "./transcript-view";
+
+/** Most characters of a task job's transcript the inspection carries; the middle of a longer one is dropped. */
+const TRANSCRIPT_BUDGET_CHARS = 200 * 1024;
+
+/** A task job's rendered transcript per the subagent's message count, so an unchanged session renders once. */
+const transcriptCache = new WeakMap<AsyncJob, { count: number; text: string }>();
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
@@ -142,6 +149,25 @@ export function inspectAsyncJob(
 	// Bash reports only non-zero exits; a completed command exited 0.
 	const exitCode = reported ?? (job.type === "bash" && job.status === "completed" ? 0 : undefined);
 	const output = job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+	let transcript: string | undefined;
+	if (job.type === "task" && job.agentId !== undefined) {
+		// The subagent's session is gone once it is parked: the last rendering stays.
+		const messages = AgentRegistry.global().get(job.agentId)?.session?.messages;
+		const cached = transcriptCache.get(job);
+		if (messages && cached?.count !== messages.length) {
+			const text = renderTranscriptMessages(messages, {
+				budget: TRANSCRIPT_BUDGET_CHARS,
+				detail: "auto",
+				turns: undefined,
+				window: undefined,
+				title: job.agentId,
+			}).text;
+			transcriptCache.set(job, { count: messages.length, text });
+			transcript = text;
+		} else {
+			transcript = cached?.text;
+		}
+	}
 	return {
 		command: job.process?.command,
 		cwd: job.process?.cwd,
@@ -154,6 +180,7 @@ export function inspectAsyncJob(
 		widget: manager.widgets?.view(job),
 		trace: job.process?.trace?.(),
 		streams: job.process?.streams && nativeShellStreams(job.process.streams),
+		transcript,
 	};
 }
 
