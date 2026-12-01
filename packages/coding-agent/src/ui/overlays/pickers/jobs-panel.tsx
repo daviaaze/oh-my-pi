@@ -11,6 +11,13 @@
  * the output of a step the user picked in the command's step view or a pipe
  * or file it writes, chosen from the source menu.
  *
+ * The log view (`l`) gives the output a tall window of lines that follows the
+ * tail while the job runs. Space pauses it on what is on screen (a count of
+ * the lines written since shows) and End, or Space again, follows again;
+ * PageUp/PageDown/Home scroll a paused window. `/` searches (`match i/N`, `n`/`N`
+ * jump between matches, Esc clears the query before it leaves the view) and
+ * `m` shows only the matching lines.
+ *
  * The sheet reads the session through {@link JobsPanelSource} whenever
  * `refresh` changes (the host ticks it while the sheet is open). A selected
  * job the session evicts stays listed until the selection moves.
@@ -19,6 +26,7 @@
  * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
 import { type Accessor, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ShellVisualization } from "@oh-my-pi/pi-natives";
@@ -42,13 +50,13 @@ import {
 	type JobTreeRow,
 	jobTreeGuide,
 } from "../../../modes/view-model/overlays/job-tree";
-import "../../styles/pickers/jobs";
-import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
+import { JOBS_LOG_LINES, type JobsSheetTerm, type JobsTermDetail, type JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
 import type { SheetAttributes } from "../sheet";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { ActionButton, QuietButton } from "../panels/common";
+import { editLine, type LineState } from "../settings/line-edit";
 
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
@@ -156,7 +164,7 @@ const OWN_OUTPUT = "out";
 /** A source written within this window reads as flowing. */
 const FLOW_WINDOW_MS = 1_500;
 /** Output pane height in the log view. */
-const LOGS_HEIGHT = "40lines";
+const LOGS_HEIGHT = `${JOBS_LOG_LINES}lines`;
 const SOURCE_ACT = "source:";
 /** Key of the job list; its events arrive at this keypath. */
 const LIST_KEY = "jobs";
@@ -233,6 +241,117 @@ function shownOutput(sources: readonly OutputSource[], pin: OutputPin | undefine
 	return { source: own, sources, pinned: false, focus: [] };
 }
 
+/** The log view stopped following the tail: it shows a snapshot of the output from `top` on. */
+interface LogHold {
+	/** The output as it stood when the view stopped following. */
+	readonly text: string;
+	/** First line on screen. */
+	readonly top: number;
+}
+
+/** What the log view shows of the output: a window of its lines, and the state of its controls. */
+interface LogView {
+	/** The lines on screen, the current match marked. */
+	readonly text: string;
+	/** The output the window is cut from (the snapshot while held). */
+	readonly source: string;
+	/** First line on screen, among the lines that pass the filter. */
+	readonly top: number;
+	/** Lines of the query's matches, among the lines that pass the filter. */
+	readonly matches: readonly number[];
+	/** The match `n`/`N` stand on (-1: no match). */
+	readonly current: number;
+	/** Held on a snapshot instead of following the tail. */
+	readonly paused: boolean;
+	/** Lines written since the hold. */
+	readonly fresh: number;
+	readonly query: LineState;
+	/** The query is being typed. */
+	readonly typing: boolean;
+	/** Only lines with the query show. */
+	readonly filter: boolean;
+}
+
+const NO_QUERY: LineState = { text: "", cursor: 0 };
+/** Marks the current match among the lines on screen. */
+const MATCH_MARK = "› ";
+const LOG_HINTS = "/ search · n/N match · m filter · space pause · end follow";
+
+/** Lines of `text` (a trailing newline ends the last one). */
+function logLines(text: string): string[] {
+	if (text === "") return [];
+	return (text.endsWith("\n") ? text.slice(0, -1) : text).split("\n");
+}
+
+/** How many lines {@link logLines} gives `text`, without cutting it. */
+function countLines(text: string): number {
+	if (text === "") return 0;
+	let count = 1;
+	for (let at = text.indexOf("\n"); at >= 0 && at < text.length - 1; at = text.indexOf("\n", at + 1)) count++;
+	return count;
+}
+
+/** The window the log view shows of `live` (or of the snapshot `hold` kept of it). */
+function logView(
+	live: string,
+	hold: LogHold | undefined,
+	query: LineState,
+	typing: boolean,
+	filter: boolean,
+	at: number,
+): LogView {
+	const source = hold ? hold.text : live;
+	const lines = logLines(source);
+	const needle = query.text.toLowerCase();
+	const hits: number[] = [];
+	if (needle !== "") {
+		for (let i = 0; i < lines.length; i++) if (stripEscapes(lines[i]!).toLowerCase().includes(needle)) hits.push(i);
+	}
+	const filtering = filter && needle !== "";
+	const visible = filtering ? hits.map(i => lines[i]!) : lines;
+	const matches = filtering ? visible.map((_, i) => i) : hits;
+	const tail = Math.max(0, visible.length - JOBS_LOG_LINES);
+	const top = hold ? Math.min(hold.top, tail) : tail;
+	const current = Math.min(at, matches.length - 1);
+	const marked = current < 0 ? -1 : matches[current]!;
+	const rows = visible.slice(top, top + JOBS_LOG_LINES);
+	const shown =
+		matches.length === 0 ? rows : rows.map((line, i) => `${top + i === marked ? MATCH_MARK : "  "}${line}`);
+	return {
+		text: shown.join("\n"),
+		source,
+		top,
+		matches,
+		current,
+		paused: hold !== undefined,
+		fresh: hold ? Math.max(0, countLines(live) - lines.length) : 0,
+		query,
+		typing,
+		filter,
+	};
+}
+
+function freshLabel(view: LogView): string {
+	return `${view.fresh} new ${view.fresh === 1 ? "line" : "lines"}`;
+}
+
+function matchLabel(view: LogView): string {
+	return view.matches.length === 0 ? "no matches" : `match ${view.current + 1}/${view.matches.length}`;
+}
+
+/** The log view's state on one line, for the terminal sheet. */
+function logStatus(view: LogView): string {
+	const { text, cursor } = view.query;
+	const parts: string[] = [];
+	if (view.typing) parts.push(`/${text.slice(0, cursor)}│${text.slice(cursor)}`);
+	else if (text !== "") parts.push(`/${text}`);
+	if (text !== "") parts.push(matchLabel(view));
+	if (text !== "" && view.filter) parts.push("filtered");
+	if (view.paused) parts.push(view.fresh > 0 ? `paused, ${freshLabel(view)}` : "paused");
+	if (!view.typing) parts.push(LOG_HINTS);
+	return parts.join(" · ");
+}
+
 /** The tree in display order and the jobs that can be selected. */
 interface JobsView {
 	readonly rows: readonly JobTreeRow<JobsPanelJob>[];
@@ -259,6 +378,15 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const pin = signal<OutputPin | undefined>(undefined);
 	/** The log view is open: the output alone, tall. */
 	const logs = signal(false);
+	/** The log view's query, and whether it is being typed. */
+	const query = signal<LineState>(NO_QUERY);
+	const typing = signal(false);
+	/** Only the lines with the query show. */
+	const filter = signal(false);
+	/** The match `n`/`N` stand on, among the query's matches. */
+	const matchAt = signal(0);
+	/** The log view holds still on a snapshot of the output (Space, a jump or a scroll) instead of following the tail. */
+	const hold = signal<LogHold | undefined>(undefined);
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 
 	const snapshot = computed(() => {
@@ -300,12 +428,26 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		return job ? source.inspect(job.id) : undefined;
 	});
 
+	const clearQuery = (): void => {
+		query.set(NO_QUERY);
+		matchAt.set(0);
+	};
+
+	/** Leave the log view: its query, filter and hold go with it. */
+	const closeLogs = (): void => {
+		logs.set(false);
+		typing.set(false);
+		filter.set(false);
+		hold.set(undefined);
+		clearQuery();
+	};
+
 	const select = (id: string | undefined): void => {
 		if (id === undefined || id === selectedId()) return;
 		if (!view().jobs.some(job => job.id === id)) return;
 		held = undefined;
 		pin.set(undefined);
-		logs.set(false);
+		closeLogs();
 		selectedId.set(id);
 	};
 
@@ -329,28 +471,85 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		source.close();
 	};
 
+	/** Pin the output pane to `next`; what the log view held belongs to the source it left. */
+	const repin = (next: OutputPin | undefined): void => {
+		pin.set(next);
+		hold.set(undefined);
+	};
+
+	/** Hold the log view on its current output, its first line on screen at `top(view)`. */
+	const holdAt = (top: (view: LogView) => number): void => {
+		const current = log();
+		if (current) hold.set({ text: current.source, top: Math.max(0, top(current)) });
+	};
+
+	/** Move to the match `delta` away (wrapping) and scroll it to the middle of the window. */
+	const jump = (delta: number): void => {
+		const current = log();
+		if (!current || current.matches.length === 0) return;
+		const count = current.matches.length;
+		const next = (((current.current + delta) % count) + count) % count;
+		matchAt.set(next);
+		hold.set({ text: current.source, top: Math.max(0, current.matches[next]! - JOBS_LOG_LINES / 2) });
+	};
+
+	const togglePause = (): void => {
+		if (log()?.paused) hold.set(undefined);
+		else holdAt(current => current.top);
+	};
+
+	const toggleFilter = (): void => {
+		filter.set(!filter());
+		jump(0);
+	};
+
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
 		// The step view's controls arrive as `shell-viz` actions carrying the control's action.
 		if (act === "shell-viz" && typeof event.value === "string") act = event.value;
 		if (act === "close") source.close();
-		else if (act === "logs") logs.set(!logs());
+		else if (act === "logs") {
+			if (logs()) closeLogs();
+			else logs.set(true);
+		} else if (act === "search") typing.set(log() !== undefined);
+		else if (act === "filter") toggleFilter();
+		else if (act === "pause") togglePause();
+		else if (act === "match:next") jump(1);
+		else if (act === "match:prev") jump(-1);
 		else if (act === "focus") focusAgent();
 		else if (act === "cancel") cancel();
-		else if (act === "follow") pin.set(undefined);
+		else if (act === "follow") repin(undefined);
 		else if (act.startsWith(SOURCE_ACT)) {
 			const id = act.slice(SOURCE_ACT.length);
-			pin.set(id === OWN_OUTPUT ? undefined : { source: id });
-		} else if (act.startsWith(STEP_ACT)) pin.set({ step: act.slice(STEP_ACT.length) });
+			repin(id === OWN_OUTPUT ? undefined : { source: id });
+		} else if (act.startsWith(STEP_ACT)) repin({ step: act.slice(STEP_ACT.length) });
 		else preferences.set(changePreferences(preferences(), act));
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
-		if (matchesSelectCancel(key)) {
-			if (logs()) logs.set(false);
-			else source.close();
+		if (logs() && typing()) {
+			if (key.kind === "release") return false;
+			if (matchesSelectCancel(key)) {
+				clearQuery();
+				typing.set(false);
+			} else if (selectKeyId(key) === "enter") typing.set(false);
+			else {
+				const next = editLine(query(), key);
+				if (next) {
+					query.set(next);
+					matchAt.set(0);
+					jump(0);
+				}
+			}
 			return true;
 		}
-		switch (selectKeyId(key)) {
+		if (matchesSelectCancel(key)) {
+			if (!logs()) source.close();
+			else if (query().text !== "") clearQuery();
+			else closeLogs();
+			return true;
+		}
+		const id = selectKeyId(key);
+		switch (id) {
 			case "up":
 				move(-1);
 				return true;
@@ -361,10 +560,41 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				cancel();
 				return true;
 			case "l":
-				logs.set(!logs());
+				if (logs()) closeLogs();
+				else logs.set(true);
 				return true;
 			case "f":
 				focusAgent();
+				return true;
+		}
+		if (!log()) return false;
+		switch (id) {
+			case "/":
+				typing.set(true);
+				return true;
+			case "n":
+				jump(1);
+				return true;
+			case "shift+n":
+				jump(-1);
+				return true;
+			case "m":
+				toggleFilter();
+				return true;
+			case "space":
+				togglePause();
+				return true;
+			case "end":
+				hold.set(undefined);
+				return true;
+			case "pageUp":
+				holdAt(at => at.top - (JOBS_LOG_LINES - 1));
+				return true;
+			case "pageDown":
+				holdAt(at => at.top + JOBS_LOG_LINES - 1);
+				return true;
+			case "home":
+				holdAt(() => 0);
 				return true;
 		}
 		return false;
@@ -392,7 +622,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
-			detail: selected ? termDetail(selected, detail(), shown()) : undefined,
+			detail: selected ? termDetail(selected, detail(), shown(), log()) : undefined,
 		};
 	});
 
@@ -403,6 +633,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		// The log view reads back the whole output once it spilled to its file, not just the inline tail.
 		const full = logs() && current?.logPath ? source.fullLog?.(current.logPath) : undefined;
 		return shownOutput(outputSources(current, job.status === "running", full), pin());
+	});
+
+	const log = computed((): LogView | undefined => {
+		const output = logs() ? shown() : undefined;
+		if (!output) return undefined;
+		return logView(output.source.text ?? "", hold(), query(), typing(), filter(), matchAt());
 	});
 
 	return (
@@ -453,6 +689,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 									shown={output}
 									preferences={preferences()}
 									logs={logs()}
+									log={log()}
 									canFocus={job.agentId !== undefined && source.focusAgent !== undefined}
 								/>
 							);
@@ -573,10 +810,12 @@ function JobDetail(props: {
 	preferences: ShellVizPreferences;
 	/** Log view: the output alone, tall, instead of the job's command, facts and widget. */
 	logs: boolean;
+	/** The log view's window and controls (set in the log view). */
+	log: LogView | undefined;
 	/** The job runs a subagent the sheet can open. */
 	canFocus: boolean;
 }): JSXNode {
-	const { job, detail, shown, logs } = props;
+	const { job, detail, shown, logs, log } = props;
 	const running = job.status === "running";
 	const age = Math.round(jobAge(job, props.now));
 	const command = detail?.command ?? (job.type === "task" ? undefined : job.label);
@@ -600,10 +839,28 @@ function JobDetail(props: {
 				/>
 				<text role="omp.jobs.id" spans={[{ t: `${job.type} · ${job.id}`, s: "mono" }]} wrap="none" truncate="end" />
 				<spacer grow={1} />
-				{props.canFocus && <ActionButton id="focus" label="Open agent" title="Open agent  f" keys={["f"]} />}
-				<ActionButton id="logs" label={logs ? "Details" : "Logs"} title="Toggle full log view  l" keys={["l"]} />
+				{props.canFocus && (
+					<ActionButton
+						id="focus"
+						label="Open agent"
+						title="Open agent  f"
+						keys={log?.typing ? undefined : ["f"]}
+					/>
+				)}
+				<ActionButton
+					id="logs"
+					label={logs ? "Details" : "Logs"}
+					title="Toggle full log view  l"
+					keys={log?.typing ? undefined : ["l"]}
+				/>
 				{running && props.cancellable && (
-					<ActionButton id="cancel" label="Cancel job" title="Cancel job  x" tone="error" keys={["x"]} />
+					<ActionButton
+						id="cancel"
+						label="Cancel job"
+						title="Cancel job  x"
+						tone="error"
+						keys={log?.typing ? undefined : ["x"]}
+					/>
 				)}
 			</row>
 			{!logs && job.type === "task" && (
@@ -646,13 +903,19 @@ function JobDetail(props: {
 					<JobWidget view={detail.widget} />
 				</col>
 			)}
-			<JobOutput shown={shown} running={running} now={props.now} tall={logs} />
+			<JobOutput shown={shown} running={running} now={props.now} tall={logs} log={log} />
 		</col>
 	);
 }
 
-function JobOutput(props: { shown: ShownOutput; running: boolean; now: number; tall: boolean }): JSXNode {
-	const { shown, running } = props;
+function JobOutput(props: {
+	shown: ShownOutput;
+	running: boolean;
+	now: number;
+	tall: boolean;
+	log: LogView | undefined;
+}): JSXNode {
+	const { shown, running, log } = props;
 	const { source } = shown;
 	const flowing = source.modified !== undefined && props.now - source.modified < FLOW_WINDOW_MS;
 	const menu: TspMenuProps | undefined =
@@ -677,7 +940,9 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number; t
 				? source.open
 					? "No output yet"
 					: "No output"
-				: undefined;
+				: log && log.text === ""
+					? "No lines match"
+					: undefined;
 	return (
 		<col key="out" role="omp.jobs.out" gap="sm">
 			<row key="source" role="omp.jobs.source" gap="sm" align="center">
@@ -714,7 +979,7 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number; t
 						<text
 							key="follow"
 							role="omp.jobs.follow"
-							text="Following"
+							text={log?.paused ? "Paused" : "Following"}
 							title="Shows what the command writes now; click a step of the command to show its output"
 							wrap="none"
 							tone={flowing ? "pending" : undefined}
@@ -722,14 +987,60 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number; t
 					)
 				)}
 			</row>
+			{props.tall && log && (
+				<row key="logbar" role="omp.jobs.logbar" gap="sm" align="center">
+					{log.typing ? (
+						<col key="query" grow={1}>
+							<input text={log.query.text} cursor={log.query.cursor} prompt="/ " sendable={false} />
+						</col>
+					) : (
+						<ActionButton id="search" label="Search" title="Search the log  /" keys={["/"]} />
+					)}
+					{log.query.text !== "" && (
+						<text key="matches" role="omp.jobs.matches" text={matchLabel(log)} wrap="none" />
+					)}
+					{log.query.text !== "" && !log.typing && (
+						<ActionButton id="match:prev" label="Prev" title="Previous match  N" keys={["N"]} />
+					)}
+					{log.query.text !== "" && !log.typing && (
+						<ActionButton id="match:next" label="Next" title="Next match  n" keys={["n"]} />
+					)}
+					{!log.typing && (
+						<ActionButton
+							id="filter"
+							label={log.filter ? "Show all" : "Filter"}
+							title="Show only the lines with the query  m"
+							keys={["m"]}
+						/>
+					)}
+					{!log.typing && (
+						<ActionButton
+							id="pause"
+							label={log.paused ? "Resume" : "Pause"}
+							title={log.paused ? "Follow the tail again  space" : "Hold the log where it is  space"}
+							keys={["space"]}
+						/>
+					)}
+					<spacer grow={1} />
+					{log.paused && (
+						<text
+							key="paused"
+							role="omp.jobs.paused"
+							text={log.fresh > 0 ? `Paused · ${freshLabel(log)}` : "Paused"}
+							tone="warning"
+							wrap="none"
+						/>
+					)}
+				</row>
+			)}
 			{note !== undefined ? (
 				<text key="empty" role="omp.jobs.nooutput" text={note} />
 			) : (
 				<ansi
 					key={`text-${stableKey(source.id)}`}
 					role="omp.jobs.output"
-					text={source.text ?? ""}
-					follow={source.open}
+					text={log?.text ?? source.text ?? ""}
+					follow={source.open && !log?.paused}
 					max={{ h: props.tall ? LOGS_HEIGHT : "16lines" }}
 				/>
 			)}
@@ -742,6 +1053,7 @@ function termDetail(
 	job: JobsPanelJob,
 	detail: JobsPanelDetail | undefined,
 	shown: ShownOutput | undefined,
+	log: LogView | undefined,
 ): JobsTermDetail {
 	const facts: string[] = [];
 	if (detail?.cwd) facts.push(`cwd ${detail.cwd}`);
@@ -754,6 +1066,7 @@ function termDetail(
 		command,
 		facts: facts.join(" · "),
 		widget: detail?.widget,
-		output: shown?.source.text,
+		output: log ? log.text : shown?.source.text,
+		log: log ? { status: logStatus(log) } : undefined,
 	};
 }
