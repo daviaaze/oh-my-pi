@@ -8,6 +8,7 @@ import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { IrcBus } from "../irc/bus";
 import { yieldQueueStaleMessage } from "../session/yield-queue";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
+import { appendJobHistory } from "./job-history";
 
 const DELIVERY_RETRY_BASE_MS = 500;
 const DELIVERY_RETRY_MAX_MS = 30_000;
@@ -219,6 +220,8 @@ export interface AsyncJob {
 	 * outlive the job row it was kept alive for.
 	 */
 	retainedArtifactsCleanup?: () => Promise<void>;
+	/** Artifacts directory this job's history entry goes to once it settles; resolved when it registered. */
+	historyDir?: string;
 }
 
 /**
@@ -286,6 +289,11 @@ export interface AsyncJobManagerOptions {
 	 * small value to assert eviction without real-time waits.
 	 */
 	consumedResultEvictionMs?: number;
+	/**
+	 * Artifacts directory the settled-job history is appended to (see {@link appendJobHistory}).
+	 * Read when a job registers, so a job keeps recording into the session it started in; no directory, no history.
+	 */
+	historyDir?: () => string | null | undefined;
 }
 
 interface AsyncJobDelivery {
@@ -504,6 +512,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retainedArtifactsCleanupGraceMs: number;
 	readonly #retainedArtifactsCleanupMaxWaitMs: number;
 	readonly #consumedResultEvictionMs: number;
+	readonly #historyDir: AsyncJobManagerOptions["historyDir"];
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
 	#disposed = false;
@@ -564,6 +573,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	constructor(options: AsyncJobManagerOptions) {
 		this.#onJobComplete = options.onJobComplete;
+		this.#historyDir = options.historyDir;
 		this.#maxRunningJobsOption = options.maxRunningJobs;
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
 		this.#retainedArtifactsCleanupGraceMs = Math.max(
@@ -636,6 +646,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
 			...(options?.foreground ? { foreground: true } : {}),
+			historyDir: this.#historyDir?.() ?? undefined,
 		};
 
 		const reportProgress = async (text: string, details?: AsyncJobDetails): Promise<void> => {
@@ -690,6 +701,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#enqueueDelivery(id, errorText);
 				}
 			}
+			if (!job.foreground) this.#recordHistory(job);
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
 			else this.#scheduleEviction(id);
 			for (const listener of this.#settleListeners) {
@@ -764,6 +776,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			type,
 			startTime: now,
 			endTime: now,
+			historyDir: this.#historyDir?.() ?? undefined,
 			label,
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
@@ -774,6 +787,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#jobs.set(job.id, job);
 		this.#evicted.delete(job.id);
 		this.#recordAgentReply(job);
+		this.#recordHistory(job);
 		this.#enqueueDelivery(job.id, deliveryText);
 		this.#scheduleEviction(job.id);
 		this.#notifyJobsChanged(job.id);
@@ -787,6 +801,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#recordAgentReply(job: AsyncJob): void {
 		if (job.agentId !== undefined && job.ownerId !== undefined) IrcBus.recordReply(job.agentId, job.ownerId);
+	}
+
+	/** Append a settled job to the history of the session it started in. */
+	#recordHistory(job: AsyncJob): void {
+		if (job.historyDir) appendJobHistory(job.historyDir, job);
 	}
 
 	/**
@@ -837,6 +856,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (!job) return false;
 		if (!job.foreground) return true;
 		job.foreground = undefined;
+		if (job.endTime !== undefined) this.#recordHistory(job);
 		this.#suppressedDeliveries.delete(jobId);
 		if (job.status === "completed" || job.status === "failed") {
 			this.#enqueueDelivery(jobId, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));

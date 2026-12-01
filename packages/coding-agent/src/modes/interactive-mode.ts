@@ -6908,7 +6908,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleAdvisorStatusCommand();
 	}
 
-	handleJobsCommand(options?: { full?: boolean }): Promise<void> {
+	handleJobsCommand(options?: { full?: boolean; history?: number }): Promise<void> {
 		return this.#commandController.handleJobsCommand(options);
 	}
 
