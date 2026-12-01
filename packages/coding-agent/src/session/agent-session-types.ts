@@ -114,6 +114,8 @@ export interface AsyncJobInspection {
 	outputModified?: number;
 	/** Artifact holding the full output when `output` is cut. */
 	artifactId?: string;
+	/** File the full output spills to once it outgrows `output`; read it for scrollback. Undefined until it spills. */
+	logPath?: string;
 	/** The job's live widget (frozen once it settles). */
 	widget?: JobWidgetView;
 	/** The command's shell trace (`AsyncJobProcess.trace`): what of it runs now, ran and failed. */

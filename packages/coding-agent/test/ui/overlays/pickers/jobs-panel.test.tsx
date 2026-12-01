@@ -260,6 +260,31 @@ test("f does nothing on a job without a subagent", () => {
 	}
 });
 
+test("the log view reads the whole output from the spill file; the details view keeps the inline tail", () => {
+	const asked: string[] = [];
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => ({ pids: [], output: "inline tail\n", logPath: "/tmp/job.log" }),
+		fullLog: path => {
+			asked.push(path);
+			return "whole history\ninline tail\n";
+		},
+		close() {},
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		expect(JSON.stringify(outputHeight(root))).not.toContain("whole history");
+		expect(asked).toEqual([]);
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).toContain("whole history");
+		expect(asked).toEqual(["/tmp/job.log"]);
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).not.toContain("whole history");
+	} finally {
+		dispose();
+	}
+});
+
 const LONG_COMMAND = Array.from({ length: 40 }, (_, i) => `echo step ${i} && sleep 1`).join("\n");
 const DETAILS: Record<string, JobsPanelDetail> = {
 	"task-1": { cwd: "/work", pids: [], widget: modelEval },

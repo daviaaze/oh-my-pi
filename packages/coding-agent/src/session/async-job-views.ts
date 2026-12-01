@@ -150,6 +150,7 @@ export function inspectAsyncJob(
 		output,
 		outputModified: job.process?.outputModified?.(),
 		artifactId: details?.meta?.truncation?.artifactId,
+		logPath: job.process?.logPath?.(),
 		widget: manager.widgets?.view(job),
 		trace: job.process?.trace?.(),
 		streams: job.process?.streams && nativeShellStreams(job.process.streams),

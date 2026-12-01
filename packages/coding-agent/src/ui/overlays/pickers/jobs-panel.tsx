@@ -90,6 +90,8 @@ export interface JobsPanelDetail {
 	readonly outputModified?: number;
 	/** Artifact holding the full output when `output` is cut. */
 	readonly artifactId?: string;
+	/** File the full output spills to once it outgrows `output`. */
+	readonly logPath?: string;
 	readonly widget?: JobWidgetView;
 	/** The command's shell trace: the command is drawn as its steps, the running one marked. */
 	readonly trace?: ShellTrace;
@@ -106,6 +108,11 @@ export interface JobsPanelSource {
 	cancel?(id: string): void;
 	/** Open the subagent a task job runs as the focused view; omitted when no subagent view applies. */
 	focusAgent?(agentId: string): void;
+	/**
+	 * The whole output of a job that spilled to `path` (see {@link JobsPanelDetail.logPath}), as far as read
+	 * so far; undefined until the first read finishes. Omitted when the host cannot read the file.
+	 */
+	fullLog?(path: string): string | undefined;
 	close(): void;
 }
 
@@ -185,11 +192,11 @@ interface ShownOutput {
 	readonly focus: readonly string[];
 }
 
-function outputSources(detail: JobsPanelDetail | undefined, running: boolean): OutputSource[] {
+function outputSources(detail: JobsPanelDetail | undefined, running: boolean, full?: string): OutputSource[] {
 	const own: OutputSource = {
 		id: OWN_OUTPUT,
 		label: "Output",
-		text: detail?.output ?? "",
+		text: full ?? detail?.output ?? "",
 		open: running,
 		modified: detail?.outputModified,
 	};
@@ -392,7 +399,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const shown = computed((): ShownOutput | undefined => {
 		const job = selectedJob();
 		if (!job) return undefined;
-		return shownOutput(outputSources(detail(), job.status === "running"), pin());
+		const current = detail();
+		// The log view reads back the whole output once it spilled to its file, not just the inline tail.
+		const full = logs() && current?.logPath ? source.fullLog?.(current.logPath) : undefined;
+		return shownOutput(outputSources(current, job.status === "running", full), pin());
 	});
 
 	return (

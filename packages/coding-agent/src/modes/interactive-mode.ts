@@ -446,6 +446,7 @@ import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
 import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
 import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
+import { JobLogReader } from "./job-log-reader";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
@@ -1306,6 +1307,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#spotlightSheetHandle: OverlayHandle | undefined;
 	#jobsSheetHandle: OverlayHandle | undefined;
 	#jobsSheetTimer: NodeJS.Timeout | undefined;
+	#jobLogReader: JobLogReader | undefined;
 	/** The last frame presented (seeds a new recorder or stream viewer). */
 	#lastFrame: PresentedFrame | undefined;
 	#editorAreaDialog: OverlayHandle | undefined;
@@ -6042,6 +6044,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.cancelGoalContinuation();
 		clearInterval(this.#jobsSheetTimer);
 		this.#jobsSheetTimer = undefined;
+		this.#jobLogReader?.dispose();
+		this.#jobLogReader = undefined;
 		this.#sttController?.dispose();
 		this.#sttController = undefined;
 		this.#extensionUiController.clearExtensionTerminalInputListeners();
@@ -6601,6 +6605,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Output tails and pids change without events: the sheet reads the session again on this tick.
 		const tick = signal(0);
 		this.#jobsSheetTimer = setInterval(() => tick.set(tick.peek() + 1), JOBS_SHEET_REFRESH_MS);
+		this.#jobLogReader = new JobLogReader(() => tick.set(tick.peek() + 1));
 		this.#jobsSheetHandle = showSheet(
 			this.shell,
 			JOBS_SHEET,
@@ -6618,6 +6623,7 @@ export class InteractiveMode implements InteractiveModeContext {
 									},
 								}),
 						focusAgent: (agentId: string) => void this.focusAgentSession(agentId),
+						fullLog: (path: string) => this.#jobLogReader?.read(path),
 						close: () => this.#jobsSheetHandle?.close(),
 					},
 					...(selected ? { selected } : {}),
@@ -6633,6 +6639,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		else if (sheet === "spotlight") this.#spotlightSheetHandle = undefined;
 		else {
 			this.#jobsSheetHandle = undefined;
+			this.#jobLogReader?.dispose();
+			this.#jobLogReader = undefined;
 			clearInterval(this.#jobsSheetTimer);
 			this.#jobsSheetTimer = undefined;
 		}
