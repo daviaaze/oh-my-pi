@@ -104,6 +104,8 @@ export interface JobsPanelSource {
 	inspect(id: string): JobsPanelDetail | undefined;
 	/** Cancel a running job; omitted by a read-only sheet. */
 	cancel?(id: string): void;
+	/** Open the subagent a task job runs as the focused view; omitted when no subagent view applies. */
+	focusAgent?(agentId: string): void;
 	close(): void;
 }
 
@@ -146,6 +148,8 @@ const COMMAND_PREVIEW_LINES = 6;
 const OWN_OUTPUT = "out";
 /** A source written within this window reads as flowing. */
 const FLOW_WINDOW_MS = 1_500;
+/** Output pane height in the log view. */
+const LOGS_HEIGHT = "40lines";
 const SOURCE_ACT = "source:";
 /** Key of the job list; its events arrive at this keypath. */
 const LIST_KEY = "jobs";
@@ -246,6 +250,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	/** The selected job as last listed: kept while the session no longer lists it. */
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
+	/** The log view is open: the output alone, tall. */
+	const logs = signal(false);
 	const preferences = signal<ShellVizPreferences>(defaultShellVizPreferences());
 
 	const snapshot = computed(() => {
@@ -292,6 +298,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (!view().jobs.some(job => job.id === id)) return;
 		held = undefined;
 		pin.set(undefined);
+		logs.set(false);
 		selectedId.set(id);
 	};
 
@@ -307,10 +314,20 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (job?.status === "running" && source.cancel) source.cancel(job.id);
 	};
 
+	/** Open the subagent the selected task job runs, closing the sheet so its transcript shows. */
+	const focusAgent = (): void => {
+		const agentId = selectedJob()?.agentId;
+		if (agentId === undefined || !source.focusAgent) return;
+		source.focusAgent(agentId);
+		source.close();
+	};
+
 	const onAction = (act: string, event: { readonly key: string; readonly value?: unknown }): void => {
 		// The step view's controls arrive as `shell-viz` actions carrying the control's action.
 		if (act === "shell-viz" && typeof event.value === "string") act = event.value;
 		if (act === "close") source.close();
+		else if (act === "logs") logs.set(!logs());
+		else if (act === "focus") focusAgent();
 		else if (act === "cancel") cancel();
 		else if (act === "follow") pin.set(undefined);
 		else if (act.startsWith(SOURCE_ACT)) {
@@ -322,7 +339,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (matchesSelectCancel(key)) {
-			source.close();
+			if (logs()) logs.set(false);
+			else source.close();
 			return true;
 		}
 		switch (selectKeyId(key)) {
@@ -334,6 +352,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				return true;
 			case "x":
 				cancel();
+				return true;
+			case "l":
+				logs.set(!logs());
+				return true;
+			case "f":
+				focusAgent();
 				return true;
 		}
 		return false;
@@ -418,6 +442,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 									cancellable={source.cancel !== undefined}
 									shown={output}
 									preferences={preferences()}
+									logs={logs()}
+									canFocus={job.agentId !== undefined && source.focusAgent !== undefined}
 								/>
 							);
 						}}
@@ -535,8 +561,12 @@ function JobDetail(props: {
 	cancellable: boolean;
 	shown: ShownOutput;
 	preferences: ShellVizPreferences;
+	/** Log view: the output alone, tall, instead of the job's command, facts and widget. */
+	logs: boolean;
+	/** The job runs a subagent the sheet can open. */
+	canFocus: boolean;
 }): JSXNode {
-	const { job, detail, shown } = props;
+	const { job, detail, shown, logs } = props;
 	const running = job.status === "running";
 	const age = Math.round(jobAge(job, props.now));
 	const command = detail?.command ?? (job.type === "task" ? undefined : job.label);
@@ -560,11 +590,13 @@ function JobDetail(props: {
 				/>
 				<text role="omp.jobs.id" spans={[{ t: `${job.type} · ${job.id}`, s: "mono" }]} wrap="none" truncate="end" />
 				<spacer grow={1} />
+				{props.canFocus && <ActionButton id="focus" label="Open agent" title="Open agent  f" keys={["f"]} />}
+				<ActionButton id="logs" label={logs ? "Details" : "Logs"} title="Toggle full log view  l" keys={["l"]} />
 				{running && props.cancellable && (
 					<ActionButton id="cancel" label="Cancel job" title="Cancel job  x" tone="error" keys={["x"]} />
 				)}
 			</row>
-			{job.type === "task" && (
+			{!logs && job.type === "task" && (
 				<col key="about" role="omp.jobs.about" gap="xs">
 					<text role="omp.jobs.title" text={jobTitle(job)} title={jobTitle(job)} wrap="word" />
 					{job.caption && (
@@ -577,7 +609,7 @@ function JobDetail(props: {
 					)}
 				</col>
 			)}
-			{presentation ? (
+			{logs ? null : presentation ? (
 				<shell
 					key="command"
 					role="omp.jobs.command"
@@ -598,18 +630,18 @@ function JobDetail(props: {
 					/>
 				)
 			)}
-			{facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
-			{detail?.widget && (
+			{!logs && facts.length > 0 && <kv role="omp.jobs.facts" layout="inline" items={facts} />}
+			{!logs && detail?.widget && (
 				<col key="widget" role="omp.jobs.widget">
 					<JobWidget view={detail.widget} />
 				</col>
 			)}
-			<JobOutput shown={shown} running={running} now={props.now} />
+			<JobOutput shown={shown} running={running} now={props.now} tall={logs} />
 		</col>
 	);
 }
 
-function JobOutput(props: { shown: ShownOutput; running: boolean; now: number }): JSXNode {
+function JobOutput(props: { shown: ShownOutput; running: boolean; now: number; tall: boolean }): JSXNode {
 	const { shown, running } = props;
 	const { source } = shown;
 	const flowing = source.modified !== undefined && props.now - source.modified < FLOW_WINDOW_MS;
@@ -688,7 +720,7 @@ function JobOutput(props: { shown: ShownOutput; running: boolean; now: number })
 					role="omp.jobs.output"
 					text={source.text ?? ""}
 					follow={source.open}
-					max={{ h: "16lines" }}
+					max={{ h: props.tall ? LOGS_HEIGHT : "16lines" }}
 				/>
 			)}
 		</col>

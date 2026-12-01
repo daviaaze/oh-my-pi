@@ -6683,6 +6683,7 @@ export class InteractiveMode implements InteractiveModeContext {
 										tick.set(tick.peek() + 1);
 									},
 								}),
+						focusAgent: (agentId: string) => void this.focusAgentSession(agentId),
 						close: () => this.#jobsSheetHandle?.close(),
 					},
 					...(selected ? { selected } : {}),

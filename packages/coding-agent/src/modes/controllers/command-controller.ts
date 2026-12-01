@@ -898,8 +898,8 @@ export class CommandController {
 	}
 
 	/**
-	 * `/jobs`: natively the live jobs sheet the jobs pill opens (inspect and
-	 * cancel included); `/jobs full`, and text mode, a report of the running
+	 * `/jobs`: the live jobs sheet the jobs pill opens (inspect, logs and
+	 * cancel included); `/jobs full`, a report of the running
 	 * and recent jobs (see {@link showCommandReport}). Both list the viewed
 	 * session's jobs and its subagents' as a tree (see {@link buildJobTree}).
 	 */
@@ -911,7 +911,7 @@ export class CommandController {
 			this.ctx.showWarning("Async background jobs are unavailable in this session.");
 			return;
 		}
-		if (this.ctx.shell.native() && !full) {
+		if (!full) {
 			this.ctx.showJobsSheet();
 			return;
 		}
