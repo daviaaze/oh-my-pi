@@ -327,6 +327,8 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { VibeModeState } from "../vibe/state";
+import { AsyncJobError } from "../async/job-manager";
+import type { JobLogChunk, JobLogRange } from "../async/job-log";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
 	type AgentModelChange,
@@ -339,6 +341,7 @@ import {
 	asyncJobTree,
 	cancelOwnedAsyncJob,
 	inspectAsyncJob,
+	readAsyncJobLog,
 	requestJobTreeCaptions,
 	runningJobWidgets,
 } from "./async-job-views";
@@ -4025,6 +4028,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined {
 		const manager = this.#asyncJobManager;
 		return manager ? inspectAsyncJob(manager, this.#agentId, id) : undefined;
+	}
+
+	/** Bytes of one async job's spilled output in this agent's tree; see {@link readAsyncJobLog}. */
+	readAsyncJobLog(id: string, range: JobLogRange): Promise<JobLogChunk> {
+		const manager = this.#asyncJobManager;
+		return manager
+			? readAsyncJobLog(manager, this.#agentId, id, range)
+			: Promise.reject(new AsyncJobError(`Job ${id} not found`));
 	}
 
 	/** Cancel a running async job this session owns; false when there is none by that id. */

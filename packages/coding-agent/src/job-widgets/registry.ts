@@ -4,12 +4,14 @@
  * worth describing (and for a caption of a command that needs explaining),
  * and pushes refreshed views to subscribers while jobs run.
  */
-import type { JobWidgetView } from "../tools/details/job-widget";
+import type { JobWidgetAlert, JobWidgetPlotBlock, JobWidgetView } from "../tools/details/job-widget";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../async/job-manager";
 import type { JobWidgetAuthor, JobWidgetAuthorRequest } from "./author";
 import { type JobCaptionWriter, needsJobCaption, normalizeJobCaption } from "./caption";
-import { JobWidgetRuntime, sampleLines } from "./runtime";
+import type { HistorySeries, JobWidgetHistory } from "./history";
+import { buildPlotBlock } from "./plot";
+import { type JobWidgetAlertFired, JobWidgetRuntime, sampleLines } from "./runtime";
 import { jobDisplayLabel } from "../async/job-label";
 import { type JobWidgetSpec, jobWidgetSkip, validateJobWidgetSpec } from "./spec";
 import type { JobWidgetBrief, JobWidgetRegistry } from "./types";
@@ -37,6 +39,12 @@ export interface JobWidgetsOptions {
 	driftLines?: number;
 	/** Age of the newest matched data past which drift re-authors. */
 	driftStaleMs?: number;
+	/** Minimum time between two reads of a job's history to redraw its plot blocks. */
+	plotMs?: number;
+	/** Where each refresh appends the numbers it read, and where plot blocks and `readSeries` read them back. The registry flushes it on dispose. */
+	history?: JobWidgetHistory;
+	/** Told once per alert rule and job when the rule's condition first holds; surfaces the alert to the job's owner. */
+	notify?: (job: AsyncJob, alert: JobWidgetAlertFired) => void;
 }
 
 const DEFAULTS = {
@@ -47,6 +55,7 @@ const DEFAULTS = {
 	maxAttempts: 3,
 	driftLines: 200,
 	driftStaleMs: 90_000,
+	plotMs: 2000,
 } as const;
 
 /** Lines a source needs before its output is worth a spec. */
@@ -79,6 +88,15 @@ interface WidgetEntry {
 	/** Set once the caption was decided: requested, or found unneeded. */
 	captionAsked?: boolean;
 	caption?: string;
+	/** Alerts that fired, oldest first, and the rules (`field op value`) that did: a rule fires once per job, across specs. */
+	alerts: JobWidgetAlert[];
+	alertRules: Set<string>;
+	/** Plot blocks read back from the history, by position in the installed spec's blocks. */
+	plots: Map<number, JobWidgetPlotBlock>;
+	/** Numbers reached the history since the plots were last read. */
+	plotDirty: boolean;
+	plotLoading: boolean;
+	plotAt: number;
 }
 
 /** {@link JobWidgetRegistry} for one root `AsyncJobManager`. */
@@ -91,7 +109,11 @@ export class JobWidgets implements JobWidgetRegistry {
 	readonly #captioner: JobCaptionWriter | undefined;
 	readonly #enabled: () => boolean;
 	readonly #now: () => number;
-	readonly #options: Required<Omit<JobWidgetsOptions, "author" | "captioner" | "enabled" | "now">>;
+	readonly #options: Required<
+		Omit<JobWidgetsOptions, "author" | "captioner" | "enabled" | "now" | "history" | "notify">
+	>;
+	readonly #history: JobWidgetHistory | undefined;
+	readonly #onAlert: JobWidgetsOptions["notify"];
 	#inFlight = 0;
 	#timer: NodeJS.Timeout | undefined;
 	#disposed = false;
@@ -101,6 +123,8 @@ export class JobWidgets implements JobWidgetRegistry {
 		this.#captioner = options.captioner;
 		this.#enabled = options.enabled ?? (() => true);
 		this.#now = options.now ?? Date.now;
+		this.#history = options.history;
+		this.#onAlert = options.notify;
 		this.#options = {
 			refreshMs: options.refreshMs ?? DEFAULTS.refreshMs,
 			minIngestMs: options.minIngestMs ?? DEFAULTS.minIngestMs,
@@ -109,6 +133,7 @@ export class JobWidgets implements JobWidgetRegistry {
 			maxAttempts: options.maxAttempts ?? DEFAULTS.maxAttempts,
 			driftLines: options.driftLines ?? DEFAULTS.driftLines,
 			driftStaleMs: options.driftStaleMs ?? DEFAULTS.driftStaleMs,
+			plotMs: options.plotMs ?? DEFAULTS.plotMs,
 		};
 	}
 
@@ -155,6 +180,12 @@ export class JobWidgets implements JobWidgetRegistry {
 			attempts: 0,
 			authorUnavailable: false,
 			specHadWatch: false,
+			alerts: [],
+			alertRules: new Set(),
+			plots: new Map(),
+			plotDirty: false,
+			plotLoading: false,
+			plotAt: Number.NEGATIVE_INFINITY,
 		};
 		this.#entries.set(job.id, entry);
 		return entry;
@@ -175,11 +206,20 @@ export class JobWidgets implements JobWidgetRegistry {
 	}
 
 	forget(jobId: string): void {
+		this.#history?.forget(jobId);
 		const entry = this.#entries.get(jobId);
 		if (!entry) return;
 		entry.request?.abort();
 		this.#entries.delete(jobId);
 		this.#syncTimer();
+	}
+
+	/**
+	 * Every series the job's widget read, at full resolution; survives the job's eviction and a session reload.
+	 * Empty without a history. `since` is the job's start time, for a job id an earlier process reused.
+	 */
+	async readSeries(jobId: string, since?: number): Promise<HistorySeries[]> {
+		return (await this.#history?.readSeries(jobId, since)) ?? [];
 	}
 
 	dispose(): void {
@@ -189,6 +229,7 @@ export class JobWidgets implements JobWidgetRegistry {
 		this.#entries.clear();
 		this.#listeners.clear();
 		this.#syncTimer();
+		void this.#history?.dispose();
 	}
 
 	/**
@@ -206,7 +247,9 @@ export class JobWidgets implements JobWidgetRegistry {
 		if (!inputs) return false;
 		let brief: JobWidgetBrief;
 		try {
-			if (entry.runtime.ingest(inputs.sources(), settled)) this.#dropMisfit(entry);
+			const read = entry.runtime.ingest(inputs.sources(), settled);
+			this.#drain(entry, false);
+			if (read) this.#dropMisfit(entry);
 			brief = inputs.brief();
 		} catch (error) {
 			logger.warn("Job widget refresh failed", { jobId: entry.job.id, error: String(error) });
@@ -215,9 +258,11 @@ export class JobWidgets implements JobWidgetRegistry {
 		if (settled) {
 			entry.frozen = true;
 			entry.request?.abort();
+			this.#maybePlots(entry, now, true);
 		} else {
 			this.#maybeAuthor(entry, brief, now);
 			this.#maybeCaption(entry, brief, now);
+			this.#maybePlots(entry, now, false);
 		}
 		return this.#recompute(entry, brief);
 	}
@@ -229,6 +274,8 @@ export class JobWidgets implements JobWidgetRegistry {
 			// A subagent's tool results are file contents and search hits; only a command's newest line says what it does.
 			lineStage: brief.kind === "bash",
 			authoring: entry.request !== undefined,
+			plots: entry.plots,
+			alerts: entry.alerts,
 		});
 		const key = JSON.stringify(view);
 		if (key === entry.viewKey) return false;
@@ -378,8 +425,63 @@ export class JobWidgets implements JobWidgetRegistry {
 	#install(entry: WidgetEntry, runtime: JobWidgetRuntime, brief: JobWidgetBrief): void {
 		logger.debug("Job widget spec installed", { jobId: entry.job.id, spec: runtime.spec });
 		entry.runtime = runtime;
+		entry.plots = new Map();
 		entry.specHadWatch = brief.watch !== undefined && brief.watch.length > 0;
 		entry.lastIngestAt = this.#now();
+		// The new runtime read the output from its start: history keeps the series it already has.
+		this.#drain(entry, true);
+		this.#maybePlots(entry, entry.lastIngestAt, true);
+	}
+
+	/** Append what the runtime read since the last call to the job's history, and surface the alerts that newly fired. */
+	#drain(entry: WidgetEntry, replay: boolean): void {
+		const samples = entry.runtime.takeSamples();
+		if (samples.length > 0 && this.#history) {
+			this.#history.record(entry.job.id, samples, { replay });
+			entry.plotDirty = true;
+		}
+		for (const alert of entry.runtime.takeAlerts()) {
+			if (entry.alertRules.has(alert.rule)) continue;
+			entry.alertRules.add(alert.rule);
+			entry.alerts.push({ message: alert.message, at: alert.at });
+			try {
+				this.#onAlert?.(entry.job, alert);
+			} catch (error) {
+				logger.warn("Job widget alert notice failed", { jobId: entry.job.id, error: String(error) });
+			}
+		}
+	}
+
+	/** Read the plot blocks' series back from the history when new numbers reached it, at most every `plotMs` unless `force`. */
+	#maybePlots(entry: WidgetEntry, now: number, force: boolean): void {
+		const spec = entry.runtime.spec;
+		if (!this.#history || !spec || !entry.plotDirty || entry.plotLoading) return;
+		if (!spec.blocks.some(block => block.kind === "plot")) return;
+		if (!force && now - entry.plotAt < this.#options.plotMs) return;
+		entry.plotDirty = false;
+		entry.plotLoading = true;
+		entry.plotAt = now;
+		void this.#loadPlots(entry, this.#history, spec);
+	}
+
+	async #loadPlots(entry: WidgetEntry, history: JobWidgetHistory, spec: JobWidgetSpec): Promise<void> {
+		try {
+			const series = await history.readSeries(entry.job.id, entry.job.startTime);
+			if (this.#disposed || this.#entries.get(entry.job.id) !== entry || entry.runtime.spec !== spec) return;
+			entry.plots = new Map(
+				spec.blocks.flatMap((block, index) =>
+					block.kind === "plot" ? [[index, buildPlotBlock(block, series)] as const] : [],
+				),
+			);
+			const brief = entry.job.widgetInputs?.brief();
+			if (brief && this.#recompute(entry, brief)) this.#notify();
+		} catch (error) {
+			if (!this.#disposed) logger.debug("Job widget plot failed", { jobId: entry.job.id, error: String(error) });
+		} finally {
+			entry.plotLoading = false;
+			// A frozen widget has no later refresh to pick up the numbers that arrived meanwhile.
+			if (entry.frozen && !this.#disposed) this.#maybePlots(entry, this.#now(), true);
+		}
 	}
 
 	/**

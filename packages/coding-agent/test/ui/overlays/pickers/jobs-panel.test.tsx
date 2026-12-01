@@ -204,6 +204,339 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 	});
 });
 
+function mountPanel(source: JobsPanelSource, selected: string): { root: UiNode; dispose: () => void } {
+	let root: UiNode | undefined;
+	let stop = (): void => {};
+	createRoot(dispose => {
+		stop = dispose;
+		root = resolveChildren(<JobsPanel source={source} selected={selected} now={() => NOW} />)()[0];
+	});
+	if (!root) throw new Error("missing jobs panel");
+	return { root, dispose: stop };
+}
+
+const outputHeight = (root: UiNode): unknown => describeTree(root, staticEnvironment(currentTheme()));
+
+test("l toggles the tall log view (Esc steps back before closing); f opens the task's subagent", () => {
+	const focused: string[] = [];
+	let closed = 0;
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: id => ({ pids: [], cwd: "/work", output: `${id} output\n` }),
+		focusAgent: id => void focused.push(id),
+		close: () => void closed++,
+	};
+	const { root, dispose } = mountPanel(source, "task-1");
+	try {
+		const before = JSON.stringify(outputHeight(root));
+		expect(before).toContain("16lines");
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).toContain("40lines");
+		bubbleKey([root], keyFromRaw("\x1b"));
+		expect(closed).toBe(0);
+		expect(JSON.stringify(outputHeight(root))).toContain("16lines");
+		bubbleKey([root], keyFromRaw("f"));
+		expect(focused).toEqual(["CreditAudit"]);
+		expect(closed).toBe(1);
+	} finally {
+		dispose();
+	}
+});
+
+test("f does nothing on a job without a subagent", () => {
+	const focused: string[] = [];
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => undefined,
+		focusAgent: id => void focused.push(id),
+		close() {},
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		bubbleKey([root], keyFromRaw("f"));
+		expect(focused).toEqual([]);
+	} finally {
+		dispose();
+	}
+});
+
+test("the log view reads the whole output from the spill file; the details view keeps the inline tail", () => {
+	const asked: string[] = [];
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => ({ pids: [], output: "inline tail\n", logPath: "/tmp/job.log" }),
+		fullLog: path => {
+			asked.push(path);
+			return "whole history\ninline tail\n";
+		},
+		close() {},
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		expect(JSON.stringify(outputHeight(root))).not.toContain("whole history");
+		expect(asked).toEqual([]);
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).toContain("whole history");
+		expect(asked).toEqual(["/tmp/job.log"]);
+		bubbleKey([root], keyFromRaw("l"));
+		expect(JSON.stringify(outputHeight(root))).not.toContain("whole history");
+	} finally {
+		dispose();
+	}
+});
+
+function findAll(root: UiNode, match: (node: UiNode) => boolean, out: UiNode[] = []): UiNode[] {
+	if (match(root)) out.push(root);
+	for (const child of root.children()) findAll(child, match, out);
+	return out;
+}
+
+const propOf = (node: UiNode | undefined, name: string): unknown =>
+	node ? Reflect.get(node.props(), name) : undefined;
+
+const withRole = (root: UiNode, role: string): UiNode[] => findAll(root, node => propOf(node, "role") === role);
+
+/** The log view's output pane, line by line. */
+const paneLines = (root: UiNode): string[] =>
+	String(propOf(withRole(root, "omp.jobs.output")[0], "text") ?? "").split("\n");
+
+const roleText = (root: UiNode, role: string): unknown => propOf(withRole(root, role)[0], "text");
+
+const numbered = (count: number): string => Array.from({ length: count }, (_, i) => `line ${i}`).join("\n");
+
+/** A running bash job whose output the test grows, and the panel in its log view. */
+function mountLog(initial: string): { root: UiNode; dispose: () => void; write: (more: string) => void } {
+	let output = initial;
+	const refresh = signal(0);
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => ({ pids: [], output }),
+		close() {},
+	};
+	let root: UiNode | undefined;
+	let stop = (): void => {};
+	createRoot(dispose => {
+		stop = dispose;
+		root = resolveChildren(<JobsPanel source={source} selected="bash-1" refresh={refresh} now={() => NOW} />)()[0];
+	});
+	if (!root) throw new Error("missing jobs panel");
+	bubbleKey([root], keyFromRaw("l"));
+	return {
+		root,
+		dispose: stop,
+		write(more) {
+			output += more;
+			refresh.set(refresh() + 1);
+		},
+	};
+}
+
+const press = (root: UiNode, ...raws: string[]): void => {
+	for (const raw of raws) bubbleKey([root], keyFromRaw(raw));
+};
+
+test("the log view shows the newest 40 lines while following", () => {
+	const { root, dispose } = mountLog(`${numbered(100)}\n`);
+	try {
+		const lines = paneLines(root);
+		expect(lines).toHaveLength(40);
+		expect(lines[0]).toBe("line 60");
+		expect(lines.at(-1)).toBe("line 99");
+	} finally {
+		dispose();
+	}
+});
+
+test("/ searches the log: match i/N, n and N jump between matches and scroll the pane to them", () => {
+	const lines = Array.from({ length: 100 }, (_, i) => (i % 25 === 5 ? `Error in step ${i}` : `line ${i}`));
+	const { root, dispose } = mountLog(`${lines.join("\n")}\n`);
+	try {
+		press(root, "/", "e", "R", "r", "o", "r");
+		// Case-insensitive; the first match (line 5) is marked and scrolled into the window.
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 1/4");
+		expect(paneLines(root)[0]).toBe("  line 0");
+		expect(paneLines(root)).toContain("› Error in step 5");
+		press(root, "\r");
+		press(root, "n");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 2/4");
+		expect(paneLines(root)).toContain("› Error in step 30");
+		expect(paneLines(root)).not.toContain("  Error in step 5");
+		press(root, "n", "n");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 4/4");
+		expect(paneLines(root)).toContain("› Error in step 80");
+		// Wraps around both ways.
+		press(root, "n");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 1/4");
+		press(root, "N");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 4/4");
+		expect(paneLines(root)).toContain("› Error in step 80");
+	} finally {
+		dispose();
+	}
+});
+
+test("a query that matches nothing says so; ANSI styling is not searched", () => {
+	const { root, dispose } = mountLog("\x1b[31mred\x1b[0m alert\nplain\n");
+	try {
+		press(root, "/", "r", "e", "d", " ", "a");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 1/1");
+		press(root, "x", "q");
+		expect(roleText(root, "omp.jobs.matches")).toBe("no matches");
+		expect(paneLines(root)).toEqual(["\x1b[31mred\x1b[0m alert", "plain"]);
+	} finally {
+		dispose();
+	}
+});
+
+test("Esc clears the query first, then steps out of the log view", () => {
+	let closed = 0;
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => ({ pids: [], output: `${numbered(50)}\n` }),
+		close: () => void closed++,
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		press(root, "l", "/", "1", "2");
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 1/1");
+		// Typing: Esc drops the query and the input.
+		press(root, "\x1b");
+		expect(withRole(root, "omp.jobs.matches")).toHaveLength(0);
+		expect(JSON.stringify(outputHeight(root))).toContain("40lines");
+		// A committed query is cleared by the next Esc, not the view left.
+		press(root, "/", "3", "\r");
+		expect(withRole(root, "omp.jobs.matches")).toHaveLength(1);
+		press(root, "\x1b");
+		expect(withRole(root, "omp.jobs.matches")).toHaveLength(0);
+		expect(JSON.stringify(outputHeight(root))).toContain("40lines");
+		press(root, "\x1b");
+		expect(JSON.stringify(outputHeight(root))).toContain("16lines");
+		expect(closed).toBe(0);
+		press(root, "\x1b");
+		expect(closed).toBe(1);
+	} finally {
+		dispose();
+	}
+});
+
+test("typing in the query does not trigger the log view's other keys", () => {
+	const cancelled: string[] = [];
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: () => ({ pids: [], output: "x marks the spot\n" }),
+		cancel: id => void cancelled.push(id),
+		close() {},
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		press(root, "l", "/", "x", "l", " ", "m");
+		expect(cancelled).toEqual([]);
+		expect(JSON.stringify(outputHeight(root))).toContain("40lines");
+		expect(roleText(root, "omp.jobs.matches")).toBe("no matches");
+	} finally {
+		dispose();
+	}
+});
+
+test("m shows only the lines with the query; n and N walk those lines", () => {
+	const { root, dispose } = mountLog("alpha 1\nbeta 2\nalpha 3\ngamma 4\nalpha 5\n");
+	try {
+		press(root, "/", "a", "l", "p", "h", "a", "\r");
+		expect(paneLines(root)).toHaveLength(5);
+		press(root, "m");
+		expect(paneLines(root)).toEqual(["› alpha 1", "  alpha 3", "  alpha 5"]);
+		expect(roleText(root, "omp.jobs.matches")).toBe("match 1/3");
+		press(root, "n");
+		expect(paneLines(root)).toEqual(["  alpha 1", "› alpha 3", "  alpha 5"]);
+		press(root, "m");
+		expect(paneLines(root)).toHaveLength(5);
+		expect(paneLines(root)).toContain("› alpha 3");
+		// Filtering for something absent leaves nothing to show.
+		press(root, "/", "z", "\r");
+		press(root, "m");
+		expect(withRole(root, "omp.jobs.nooutput")[0]?.props()).toMatchObject({ text: "No lines match" });
+	} finally {
+		dispose();
+	}
+});
+
+test("Space pauses the tail with a new-lines count; End and Space follow again", () => {
+	const { root, dispose, write } = mountLog(`${numbered(100)}\n`);
+	try {
+		expect(withRole(root, "omp.jobs.paused")).toHaveLength(0);
+		press(root, " ");
+		expect(roleText(root, "omp.jobs.paused")).toBe("Paused");
+		write("line 100\nline 101\n");
+		// The held window does not move; the indicator counts what was written since.
+		expect(paneLines(root).at(-1)).toBe("line 99");
+		expect(roleText(root, "omp.jobs.paused")).toBe("Paused · 2 new lines");
+		write("line 102\n");
+		expect(roleText(root, "omp.jobs.paused")).toBe("Paused · 3 new lines");
+		expect(paneLines(root).at(-1)).toBe("line 99");
+		// End resumes on the live tail.
+		press(root, "\x1b[F");
+		expect(withRole(root, "omp.jobs.paused")).toHaveLength(0);
+		expect(paneLines(root).at(-1)).toBe("line 102");
+		// Space toggles, and one new line reads in the singular.
+		press(root, " ");
+		write("line 103\n");
+		expect(roleText(root, "omp.jobs.paused")).toBe("Paused · 1 new line");
+		press(root, " ");
+		expect(paneLines(root).at(-1)).toBe("line 103");
+	} finally {
+		dispose();
+	}
+});
+
+test("a paused window scrolls by pages and to the top; the pause button toggles it", () => {
+	const { root, dispose } = mountLog(`${numbered(100)}\n`);
+	try {
+		press(root, "\x1b[5~");
+		expect(roleText(root, "omp.jobs.paused")).toBe("Paused");
+		expect(paneLines(root)[0]).toBe("line 21");
+		press(root, "\x1b[5~");
+		expect(paneLines(root)[0]).toBe("line 0");
+		press(root, "\x1b[6~");
+		expect(paneLines(root)[0]).toBe("line 39");
+		press(root, "\x1b[H");
+		expect(paneLines(root)[0]).toBe("line 0");
+		bubbleEvent([root], { type: "action", key: "pause", act: "pause", mods: [] });
+		expect(withRole(root, "omp.jobs.paused")).toHaveLength(0);
+		expect(paneLines(root)[0]).toBe("line 60");
+	} finally {
+		dispose();
+	}
+});
+
+test("leaving the log view drops its query, filter and pause", () => {
+	const { root, dispose } = mountLog(`${numbered(100)}\n`);
+	try {
+		press(root, "/", "9", "\r", "m", " ");
+		press(root, "l", "l");
+		expect(withRole(root, "omp.jobs.matches")).toHaveLength(0);
+		expect(withRole(root, "omp.jobs.paused")).toHaveLength(0);
+		expect(paneLines(root)[0]).toBe("line 60");
+	} finally {
+		dispose();
+	}
+});
+
+test("the terminal sheet's log status carries the query, matches and pause", () => {
+	const { root, dispose, write } = mountLog("one\ntwo\nthree\n");
+	try {
+		const status = (pattern: RegExp): object => ({ detail: { log: { status: expect.stringMatching(pattern) } } });
+		press(root, "/", "t");
+		expect(propOf(root, "term")).toMatchObject(status(/^\/t│ · match 1\/2 · paused$/));
+		press(root, "\r");
+		write("four\n");
+		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · paused, 1 new line · \/ search/));
+		press(root, "m");
+		expect(propOf(root, "term")).toMatchObject(status(/^\/t · match 1\/2 · filtered · paused, 1 new line/));
+	} finally {
+		dispose();
+	}
+});
+
 const LONG_COMMAND = Array.from({ length: 40 }, (_, i) => `echo step ${i} && sleep 1`).join("\n");
 const DETAILS: Record<string, JobsPanelDetail> = {
 	"task-1": { cwd: "/work", pids: [], widget: modelEval },

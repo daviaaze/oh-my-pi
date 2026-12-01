@@ -16,12 +16,13 @@
  * (`widget`, `tile`); see `src/ui/styles/tools/jobs/widget.ts`.
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
-import type { TspChartMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspChartMark, TspChartPoint, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type {
 	JobTileType,
 	JobWidgetBlock,
 	JobWidgetMeterBlock,
+	JobWidgetPlotBlock,
 	JobWidgetSparkBlock,
 	JobWidgetStatBlock,
 	JobWidgetTrend,
@@ -170,6 +171,27 @@ function sparkChart(block: JobWidgetSparkBlock) {
 		...(marks.length > 0 ? { marks } : {}),
 		token: toneColor(block.tone ?? DEFAULT_TONE),
 		summary: `${plainLine(block.label)} ${plainLine(block.last)}`,
+	};
+}
+
+/**
+ * A plot as a scatter chart: a dot per point with seconds since the first as x, one palette color per series (the
+ * chart's legend names them) and the point's own tooltip.
+ */
+function plotChart(block: JobWidgetPlotBlock) {
+	return {
+		kind: "scatter" as const,
+		points: block.series.flatMap((series): TspChartPoint[] => {
+			const group = plainLine(series.label);
+			return series.values.map((value, index) => ({
+				x: (series.times[index]! - block.from) / 1000,
+				y: value,
+				group,
+				title: plainLine(`${group} · ${series.tips[index] ?? ""}`),
+			}));
+		}),
+		xUnit: "s",
+		yLabel: plainLine(block.label),
 	};
 }
 
@@ -342,6 +364,18 @@ function WidgetBlock(props: { readonly block: JobWidgetBlock; readonly nodeKey?:
 					truncate="end"
 				/>
 			);
+		case "plot":
+			return (
+				<col key={nodeKey} role="omp.job.widget.plot" gap="xs">
+					<text
+						role="omp.job.widget.caption"
+						spans={[{ s: "dim", t: plainLine(block.label) }]}
+						wrap="none"
+						truncate="end"
+					/>
+					{block.series.length > 0 ? <chart key="chart" {...plotChart(block)} grow={1} /> : <Waiting />}
+				</col>
+			);
 	}
 }
 
@@ -355,6 +389,15 @@ export function JobWidget(props: { readonly view: JobWidgetView; readonly nodeKe
 	return (
 		<col key={props.nodeKey} role="omp.job.widget" gap="xs" term={{ widget: view }}>
 			<WidgetHead view={view} />
+			{(view.alerts ?? []).map((alert, index) => (
+				<text
+					key={`alert-${index}`}
+					role="omp.job.widget.alert"
+					spans={[{ s: toneColor("warning"), t: `⚠ ${plainLine(alert.message)}` }]}
+					wrap="none"
+					truncate="end"
+				/>
+			))}
 			{view.blocks.map((block, index) => (
 				<WidgetBlock nodeKey={`${index}-${block.kind}`} block={block} />
 			))}

@@ -10,6 +10,7 @@
  */
 import type { AgentMessage, AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { JobLogChunk, JobLogRange } from "../async/job-log";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -371,6 +372,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	getRunningJobWidgets(): JobWidgetEntry[];
 	/** Details of one async job. */
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined;
+	/** Bytes of one async job's spilled output, read by the host that owns its log (see {@link AsyncJobInspection.logPath}). */
+	readAsyncJobLog(id: string, range: JobLogRange): Promise<JobLogChunk>;
 	/** Cancel one async job; returns whether it was running. */
 	cancelAsyncJob(id: string): boolean;
 	/** Ask running jobs to refresh their captions. */

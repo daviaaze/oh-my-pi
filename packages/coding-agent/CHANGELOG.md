@@ -52,6 +52,14 @@
 - `task` results include `model` and `fallback` attributes ([#16017](https://github.com/can1357/oh-my-pi/issues/16017))
 - Added a terminal notification when a plan is ready for approval (controlled by `completion.notify`) ([#7724](https://github.com/can1357/oh-my-pi/issues/7724))
 - MCP servers can ask you questions mid-tool-call, during `mcp://` reads and in prompt commands, shown as a form you can submit, decline or cancel ([#20270](https://github.com/can1357/oh-my-pi/pull/20270) by [@ilayu-blip](https://github.com/ilayu-blip))
+- Added `toolInterceptor.enabled` and `toolInterceptor.rules` to intercept matching tool calls before approval using regex patterns and/or batched `judge`-model questions, redirecting the agent with custom guidance ([#19642](https://github.com/can1357/oh-my-pi/pull/19642) by [@asuffield](https://github.com/asuffield))
+- `hindsight.mentalModelMaxTokens` (env `HINDSIGHT_MENTAL_MODEL_MAX_TOKENS`) sets the completion budget for auto-seeded Hindsight mental models; built-in seed budgets rise from 600/800 to 4096 so refreshes no longer truncate ([#6300](https://github.com/can1357/oh-my-pi/issues/6300))
+- `ssh.multiplexing` setting (env `PI_SSH_MULTIPLEXING`): when off, `ssh://` passes no ControlMaster/ControlPath/ControlPersist options and starts no master, so ssh_config applies unmodified ([#17532](https://github.com/can1357/oh-my-pi/issues/17532))
+- The `full` and `nerd` status-line presets include the `usage` segment ([#9929](https://github.com/can1357/oh-my-pi/issues/9929))
+- `statusLine.segmentOptions.usage.showResetCredits: false` hides the saved-reset `✦ … exp …` badge while keeping the quota windows ([#12915](https://github.com/can1357/oh-my-pi/issues/12915))
+- **GitHub:** Edit a PR's title, body, base, reviewers, assignees, labels, draft status, or open/closed state with `github` `pr_update`. `file_read` lists directories and reads `:start-end`, `:start-`, or `:-N` line ranges; `search_code` shows the line that matched; `pr_create` suggests `head="<owner>:<branch>"` when a fork branch is not found ([#20968](https://github.com/can1357/oh-my-pi/pull/20968) by [@asuffield](https://github.com/asuffield))
+- `/jobs history [n]` lists the session's newest settled background jobs with duration, exit code and log file after their rows leave `/jobs`; the last 500 are kept in the session artifacts directory
+- Job widgets keep their numbers in a per-session `job-widget-series.jsonl` (capped at 5 MB) so a `plot` block draws several series from the job's start and a finished job's series survive eviction and session reload. A job's widget may carry `alerts` (`field`, `op`, `value`, `message`) when the user's intent states a threshold; the first time one holds, it shows under the widget's title and reaches the agent as an `async-notify` notice
 
 ### Changed
 

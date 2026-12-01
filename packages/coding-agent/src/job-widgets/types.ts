@@ -6,6 +6,7 @@
  */
 import type { JobWidgetView } from "../tools/details/job-widget";
 import type { AsyncJob } from "../async/job-manager";
+import type { HistorySeries } from "./history";
 
 /** Id of a task job's source carrying its subagent's finished tool calls. */
 export const TOOLS_SOURCE_ID = "tools";
@@ -92,5 +93,11 @@ export interface JobWidgetRegistry {
 	subscribe(listener: () => void): () => void;
 	/** Drops a job's widget and caption, once its row is evicted. */
 	forget(jobId: string): void;
+	/**
+	 * Every series the job's widget read, at full resolution (a rule's numbers over time), from the persisted
+	 * history: outlives the job's row and a session reload. `since` is the job's start time. Absent from a
+	 * registry that cannot reach the history (a worker's proxy).
+	 */
+	readSeries?(jobId: string, since?: number): Promise<HistorySeries[]>;
 	dispose(): void;
 }

@@ -68,6 +68,8 @@ import {
 	isLocalAgentSession,
 	type ToolExecutionUpdateEvent,
 } from "../session/agent-session-handle";
+import { AsyncJobError } from "../async/job-manager";
+import type { JobLogChunk, JobLogRange } from "../async/job-log";
 import type {
 	AgentSessionDisposeOptions,
 	AsyncJobInspection,
@@ -89,6 +91,7 @@ import {
 	asyncJobTree,
 	cancelOwnedAsyncJob,
 	inspectAsyncJob,
+	readAsyncJobLog,
 	requestJobTreeCaptions,
 	runningJobWidgets,
 } from "../session/async-job-views";
@@ -693,6 +696,12 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined {
 		return this.#asyncJobs ? inspectAsyncJob(this.#asyncJobs, this.agentId, id) : undefined;
+	}
+
+	readAsyncJobLog(id: string, range: JobLogRange): Promise<JobLogChunk> {
+		return this.#asyncJobs
+			? readAsyncJobLog(this.#asyncJobs, this.agentId, id, range)
+			: Promise.reject(new AsyncJobError(`Job ${id} not found`));
 	}
 
 	cancelAsyncJob(id: string): boolean {

@@ -114,6 +114,13 @@ export interface AsyncJobInspection {
 	outputModified?: number;
 	/** Artifact holding the full output when `output` is cut. */
 	artifactId?: string;
+	/** File the full output spills to once it outgrows `output`; read it for scrollback. Undefined until it spills. */
+	logPath?: string;
+	/**
+	 * A task job's subagent transcript as plain text, bounded to ~200 KiB with the middle dropped (the newest
+	 * messages are kept); the job's own output to show in place of `output`/`logPath`. Undefined for other jobs.
+	 */
+	transcript?: string;
 	/** The job's live widget (frozen once it settles). */
 	widget?: JobWidgetView;
 	/** The command's shell trace (`AsyncJobProcess.trace`): what of it runs now, ran and failed. */

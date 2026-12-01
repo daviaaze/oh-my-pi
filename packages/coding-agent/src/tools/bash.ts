@@ -1644,6 +1644,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let latestText = "";
 		// When the command last wrote its own output: the jobs sheet follows whichever source flows.
 		let outputModified: number | undefined;
+		// The file the run's full output spills to once it outgrows the inline tail; the jobs sheet reads it back.
+		let logPath: string | undefined;
 		let latestProgressDetails: BashProgressDetails | undefined;
 		let backgrounded = !options.foreground;
 		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
@@ -1767,7 +1769,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								});
 							},
 						}),
-						allocateArtifact: this.session.allocateOutputArtifact,
+						allocateArtifact: this.session.allocateOutputArtifact
+							? async () => {
+									const claimed = await this.session.allocateOutputArtifact?.();
+									if (claimed?.path) logPath = claimed.path;
+									return claimed ?? {};
+								}
+							: undefined,
 						onChunk: chunk => {
 							outputModified = Date.now();
 							outputTap.append(chunk);
@@ -1852,6 +1860,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					pids: () => pids(),
 					streams,
 					outputModified: () => outputModified,
+					logPath: () => logPath,
 					trace: () => liveTrace ?? latestProgressDetails?.trace,
 				},
 				intent: options.intent,

@@ -51,6 +51,7 @@ import { sessionModeRows } from "../../slash-commands/helpers/session-modes";
 import { buildToolsMarkdown } from "../../slash-commands/helpers/tools-markdown";
 import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlays/job-tree";
+import { jobHistoryRows } from "../../slash-commands/helpers/job-history-report";
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import { type CompactMode, findCompactMode } from "../../session/compact-modes";
 import {
@@ -898,12 +899,20 @@ export class CommandController {
 	}
 
 	/**
-	 * `/jobs`: natively the live jobs sheet the jobs pill opens (inspect and
-	 * cancel included); `/jobs full`, and text mode, a report of the running
+	 * `/jobs`: the live jobs sheet the jobs pill opens (inspect, logs and
+	 * cancel included); `/jobs full`, a report of the running
 	 * and recent jobs (see {@link showCommandReport}). Both list the viewed
 	 * session's jobs and its subagents' as a tree (see {@link buildJobTree}).
+	 * `/jobs history [n]`: a report of the session's newest `n` settled jobs, which outlive
+	 * their rows here (see {@link jobHistoryRows}).
 	 */
-	async handleJobsCommand(options?: { full?: boolean }): Promise<void> {
+	async handleJobsCommand(options?: { full?: boolean; history?: number }): Promise<void> {
+		if (options?.history !== undefined) {
+			const rows = await jobHistoryRows(this.ctx.sessionManager.getArtifactsDir(), options.history);
+			const text = rows.length > 0 ? rows.join("\n") : currentTheme().fg("dim", "No job history yet.");
+			this.showCommandReport({ title: "Job History", body: () => reportTextView(text) });
+			return;
+		}
 		const full = options?.full === true;
 		if (full) this.ctx.viewSession.requestJobCaptions();
 		const tree = this.ctx.viewSession.getAsyncJobTree();
@@ -911,7 +920,7 @@ export class CommandController {
 			this.ctx.showWarning("Async background jobs are unavailable in this session.");
 			return;
 		}
-		if (this.ctx.shell.native() && !full) {
+		if (!full) {
 			this.ctx.showJobsSheet();
 			return;
 		}

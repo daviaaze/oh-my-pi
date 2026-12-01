@@ -79,7 +79,9 @@ class WorkerJobFeed {
 
 	delta(): JobFeedDelta {
 		const { process, widgetInputs } = this.#inputs;
-		if (!widgetInputs) return { pids: process ? [...process.pids()] : undefined };
+		if (!widgetInputs) {
+			return { pids: process ? [...process.pids()] : undefined, logPath: process?.logPath?.() };
+		}
 		const sources: JobFeedSource[] = [];
 		for (const source of widgetInputs.sources()) {
 			const known = this.#offsets.get(source.id);
@@ -96,7 +98,12 @@ class WorkerJobFeed {
 				...(reset ? { reset: true } : {}),
 			});
 		}
-		return { pids: process ? [...process.pids()] : undefined, brief: widgetInputs.brief(), sources };
+		return {
+			pids: process ? [...process.pids()] : undefined,
+			logPath: process?.logPath?.(),
+			brief: widgetInputs.brief(),
+			sources,
+		};
 	}
 }
 
@@ -143,10 +150,12 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
-		const pids = wire.process?.pids ?? [];
+		const { pids = [], logPath } = wire.process ?? {};
 		this.process =
 			local?.process ??
-			(wire.process ? { command: wire.process.command, cwd: wire.process.cwd, pids: () => pids } : undefined);
+			(wire.process
+				? { command: wire.process.command, cwd: wire.process.cwd, pids: () => pids, logPath: () => logPath }
+				: undefined);
 		this.widgetInputs = local?.widgetInputs;
 	}
 
@@ -232,6 +241,8 @@ export class RemoteAsyncJobManager
 		isDeliverySuperseded: "callSync",
 		/** Forward a row's `retainedArtifactsCleanup` assignment to main. */
 		setRetainedArtifactsCleanup: "notify",
+		/** Served from the file on the root's host. */
+		readJobLog: "call",
 	})
 	implements AsyncJobManagerApi
 {

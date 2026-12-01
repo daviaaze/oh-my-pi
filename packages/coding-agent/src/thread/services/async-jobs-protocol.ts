@@ -28,6 +28,7 @@ import {
 	type AsyncJobType,
 	type EvictedJob,
 } from "../../async/job-manager";
+import type { JobLogChunk, JobLogRange } from "../../async/job-log";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
@@ -55,7 +56,13 @@ export interface AsyncJobWire {
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
 	/** The job's process: command line, start directory, and its live pids at projection time. */
-	readonly process?: { readonly command: string; readonly cwd: string; readonly pids: readonly number[] };
+	readonly process?: {
+		readonly command: string;
+		readonly cwd: string;
+		readonly pids: readonly number[];
+		/** File the job's full output spilled to on the root's host, once it did. */
+		readonly logPath?: string;
+	};
 	/** Whether the job offers widget inputs on the root's thread. */
 	readonly hasWidgetInputs: boolean;
 }
@@ -73,6 +80,8 @@ export interface JobFeedSource {
 /** What changed in a worker-registered job's process and widget inputs. */
 export interface JobFeedDelta {
 	readonly pids?: readonly number[];
+	/** File the job's full output spilled to, once it did (see `AsyncJobProcess.logPath`). */
+	readonly logPath?: string;
 	readonly brief?: JobWidgetBrief;
 	readonly sources?: readonly JobFeedSource[];
 }
@@ -182,6 +191,11 @@ export type AsyncJobManagerProtocol = {
 	widgetRequestCaption: RpcMethod<[jobId: string], void>;
 	widgetSubscribe: RpcMethod<[listener: WireCallback<[]>], WireUnsubscribe>;
 	widgetForget: RpcMethod<[jobId: string], void>;
+	/**
+	 * Bytes of the job's spilled output, read by the host that owns the file; rejects with `AsyncJobError`
+	 * for an unknown job, one without a log, or an unreadable file.
+	 */
+	readJobLog: RpcMethod<[jobId: string, range: JobLogRange], JobLogChunk>;
 };
 
 const SHUTDOWN_SENTINEL_KEY = "__ompAsyncJobManagerShutdown";

@@ -89,13 +89,52 @@ export interface JobWidgetTextBlock {
 	text: string;
 }
 
+/** One overlaid line of a plot: full-resolution points of a field (or one key of it), downsampled to fit. */
+export interface JobWidgetPlotSeries {
+	/** What the line is (`p50`, `gpt-5`). */
+	label: string;
+	/** Epoch ms of each point, oldest first. */
+	times: number[];
+	/** Same length as `times`. */
+	values: number[];
+	/** Per-point tooltip text, same length as `times` (`12:04:31 · 186 tok/s`). */
+	tips: string[];
+	/** Latest value, formatted (`186 tok/s`). */
+	last: string;
+}
+
+/**
+ * Several series overlaid on one time axis, drawn from the job's persisted
+ * history rather than the in-memory spark ring, so a long job keeps its
+ * early points.
+ */
+export interface JobWidgetPlotBlock {
+	kind: "plot";
+	label: string;
+	series: JobWidgetPlotSeries[];
+	/** Value domain shared by every series. */
+	min: number;
+	max: number;
+	/** Time domain (epoch ms) shared by every series. */
+	from: number;
+	to: number;
+}
+
 export type JobWidgetBlock =
 	| JobWidgetSparkBlock
 	| JobWidgetBarsBlock
 	| JobWidgetMeterBlock
 	| JobWidgetStatBlock
 	| JobWidgetGridBlock
-	| JobWidgetTextBlock;
+	| JobWidgetTextBlock
+	| JobWidgetPlotBlock;
+
+/** A rule of the spec's `alerts` that held: what the user asked to be told. */
+export interface JobWidgetAlert {
+	message: string;
+	/** Epoch ms of the refresh that saw the condition hold. */
+	at: number;
+}
 
 /**
  * Everything a renderer needs to draw one job's widget. Plain JSON: it rides
@@ -114,6 +153,8 @@ export interface JobWidgetView {
 	state: JobWidgetState;
 	/** Epoch ms of the newest data the view reflects. */
 	updatedAt: number;
+	/** Alerts that fired, oldest first; each rule fires once per job. */
+	alerts?: JobWidgetAlert[];
 }
 
 // =============================================================================

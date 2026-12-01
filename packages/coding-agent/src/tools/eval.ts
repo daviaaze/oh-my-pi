@@ -161,6 +161,8 @@ interface ResolvedEvalCell extends PreparedEvalSource {
 	excludeWebP: boolean | undefined;
 	/** Aborts the run when the session tears down its eval executions. */
 	sessionAbort: AbortController;
+	/** File the cell's full output spills to once it outgrows the inline tail; set by the run, read by the jobs sheet. */
+	logPath?: string;
 }
 
 type JobFrameState = "running" | "completed" | "failed" | "cancelled";
@@ -498,6 +500,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				ownerId: session.getAgentId?.() ?? undefined,
 				foreground: !startBackgrounded,
 				intent: session.getToolCallIntent?.(toolCallId),
+				process: { command: cell.displayCode, cwd: session.cwd, pids: () => [], logPath: () => cell.logPath },
 			},
 		);
 
@@ -596,7 +599,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		};
 
 		const outputSink = new OutputSink({
-			allocateArtifact: session.allocateOutputArtifact,
+			allocateArtifact: session.allocateOutputArtifact
+				? async () => {
+						const claimed = await session.allocateOutputArtifact?.();
+						if (claimed?.path) cell.logPath = claimed.path;
+						return claimed ?? {};
+					}
+				: undefined,
 			headBytes: resolveOutputSinkHeadBytes(session.settings),
 			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
 			maxColumns: resolveOutputMaxColumns(session.settings),

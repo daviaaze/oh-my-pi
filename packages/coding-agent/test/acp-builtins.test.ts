@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { ResetCreditTarget, UsageReport } from "@oh-my-pi/pi-ai";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
@@ -510,7 +511,7 @@ describe("ACP builtin slash commands", () => {
 			expect(output[1]).toContain(`  ${command}`);
 			expect(output[1]).toContain("````text\n");
 			expect(output[1]).toContain("build done");
-			expect(output[2]).toContain("Usage: /jobs [full|kill <id>|kill all]");
+			expect(output[2]).toContain("Usage: /jobs [full|history [n]|kill <id>|kill all]");
 		});
 
 		it("full strips control sequences and fences the command", async () => {
@@ -528,6 +529,53 @@ describe("ACP builtin slash commands", () => {
 			expect(output[0]).toMatch(
 				/````text\n\[j1\] bash \(running\) — \S+\n {2}printf x{150} ```\n {2}# heading TAIL\n````$/,
 			);
+		});
+
+		it("history lists settled jobs newest first with their duration, exit code and log file", async () => {
+			const { output, runtime } = createRuntime();
+			const dir = TempDir.createSync("@pi-acp-job-history-");
+			const manager = new AsyncJobManager({ historyDir: () => dir.path(), onJobComplete: async () => {} });
+			try {
+				runtime.sessionManager.getArtifactsDir = () => dir.path();
+				await run("/jobs history", runtime);
+				for (const [id, exitCode] of [
+					["j1", 0],
+					["j2", 2],
+				] as const) {
+					manager.register(
+						"bash",
+						`make ${id}`,
+						async ({ reportProgress }) => {
+							await reportProgress("", { exitCode });
+							if (exitCode !== 0) throw new Error("failed");
+							return "";
+						},
+						{
+							id,
+							process: { command: `make ${id}`, cwd: "/w", pids: () => [], logPath: () => `/tmp/${id}.log` },
+						},
+					);
+					await manager.getJob(id)!.promise;
+				}
+
+				for (const cmd of ["/jobs history", "/jobs history 1", "/jobs history 0", "/jobs history nope"]) {
+					await run(cmd, runtime);
+				}
+
+				expect(output[0]).toContain("No job history yet");
+				expect(output[1]).toMatch(
+					/\[j2\] bash \(failed\) — \d+s, exit 2, ended .+\n {2}make j2\n {2}log: \/tmp\/j2\.log/,
+				);
+				expect(output[1].indexOf("[j1]")).toBeGreaterThan(output[1].indexOf("[j2]"));
+				expect(output[1]).toContain("[j1] bash (completed) — 0s, exit 0");
+				expect(output[2]).not.toContain("[j1]");
+				expect(output[2]).toContain("log: /tmp/j2.log");
+				expect(output[3]).toContain("Usage: /jobs [full|history [n]|kill <id>|kill all]");
+				expect(output[4]).toContain("Usage: /jobs");
+			} finally {
+				await manager.dispose({ timeoutMs: 1_000 });
+				dir.removeSync();
+			}
 		});
 
 		it("kill collapses tabs/newlines and bounds the echoed id", async () => {

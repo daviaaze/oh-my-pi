@@ -61,6 +61,11 @@ class MirroredProcess implements AsyncJobProcess {
 		this.mirror.refresh();
 		return this.mirror.pids;
 	}
+
+	logPath(): string | undefined {
+		this.mirror.refresh();
+		return this.mirror.logPath;
+	}
 }
 
 /** Main-side mirror of one worker widget source: the text received so far. */
@@ -71,6 +76,7 @@ class JobFeedMirror implements JobWidgetInputs {
 	readonly process: MirroredProcess | undefined;
 	readonly widgetInputs: JobWidgetInputs | undefined;
 	pids: readonly number[] = [];
+	logPath: string | undefined;
 	#brief: JobWidgetBrief | undefined;
 	readonly #sources = new Map<string, MirroredSource>();
 	readonly #pull: WireJobFeed["pull"];
@@ -103,6 +109,7 @@ class JobFeedMirror implements JobWidgetInputs {
 	/** Adopt a delta; `final` is the settled body's last one, after which no pulls run. */
 	apply(delta: JobFeedDelta, final = false): void {
 		if (delta.pids) this.pids = delta.pids;
+		if (delta.logPath) this.logPath = delta.logPath;
 		if (delta.brief) this.#brief = delta.brief;
 		for (const source of delta.sources ?? []) {
 			let mirror = this.#sources.get(source.id);
@@ -164,6 +171,7 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 							: process instanceof MirroredProcess
 								? process.mirror.pids
 								: [...process.pids()],
+					logPath: process instanceof MirroredProcess ? process.mirror.logPath : process.logPath?.(),
 				}
 			: undefined,
 		hasWidgetInputs: job.widgetInputs !== undefined,
@@ -299,6 +307,7 @@ function serveManager(
 			);
 		},
 		widgetForget: (manager, jobId) => manager.widgets?.forget(jobId),
+		readJobLog: (manager, jobId, range) => manager.readJobLog(jobId, range),
 	};
 }
 

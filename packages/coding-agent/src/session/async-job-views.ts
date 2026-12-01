@@ -4,12 +4,20 @@
  * the main thread's mirror of a worker-homed session, which scopes the same
  * root manager to the child's agent id.
  */
-import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import { type AsyncJob, AsyncJobError, type AsyncJobManagerApi, type JobLogChunk, type JobLogRange } from "../async";
+import { asyncJobExitCode } from "../async/job-history";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import { nativeShellStreams } from "../tools/shell-steps";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
 import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJobTree } from "./agent-session-types";
+import { renderTranscriptMessages } from "./transcript-view";
+
+/** Most characters of a task job's transcript the inspection carries; the middle of a longer one is dropped. */
+const TRANSCRIPT_BUDGET_CHARS = 200 * 1024;
+
+/** A task job's rendered transcript per the subagent's message count, so an unchanged session renders once. */
+const transcriptCache = new WeakMap<AsyncJob, { count: number; text: string }>();
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
 function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
@@ -138,10 +146,27 @@ export function inspectAsyncJob(
 	const job = manager.getJob(id);
 	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) return undefined;
 	const details = job.latestDetails;
-	const reported = typeof details?.exitCode === "number" ? details.exitCode : undefined;
-	// Bash reports only non-zero exits; a completed command exited 0.
-	const exitCode = reported ?? (job.type === "bash" && job.status === "completed" ? 0 : undefined);
+	const exitCode = asyncJobExitCode(job);
 	const output = job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+	let transcript: string | undefined;
+	if (job.type === "task" && job.agentId !== undefined) {
+		// The subagent's session is gone once it is parked: the last rendering stays.
+		const messages = AgentRegistry.global().get(job.agentId)?.session?.messages;
+		const cached = transcriptCache.get(job);
+		if (messages && cached?.count !== messages.length) {
+			const text = renderTranscriptMessages(messages, {
+				budget: TRANSCRIPT_BUDGET_CHARS,
+				detail: "auto",
+				turns: undefined,
+				window: undefined,
+				title: job.agentId,
+			}).text;
+			transcriptCache.set(job, { count: messages.length, text });
+			transcript = text;
+		} else {
+			transcript = cached?.text;
+		}
+	}
 	return {
 		command: job.process?.command,
 		cwd: job.process?.cwd,
@@ -150,10 +175,30 @@ export function inspectAsyncJob(
 		output,
 		outputModified: job.process?.outputModified?.(),
 		artifactId: details?.meta?.truncation?.artifactId,
+		logPath: job.process?.logPath?.(),
 		widget: manager.widgets?.view(job),
 		trace: job.process?.trace?.(),
 		streams: job.process?.streams && nativeShellStreams(job.process.streams),
+		transcript,
 	};
+}
+
+/**
+ * Bytes of the spilled output of one job in `rootId`'s tree (see {@link inspectAsyncJob}), read by the
+ * host that owns its log, so `AsyncJobInspection.logPath` need not be readable here. Rejects with
+ * `AsyncJobError` when the job is unknown, outside the tree, evicted, has no log, or its file is unreadable.
+ */
+export function readAsyncJobLog(
+	manager: AsyncJobManagerApi,
+	rootId: string | undefined,
+	id: string,
+	range: JobLogRange,
+): Promise<JobLogChunk> {
+	const job = manager.getJob(id);
+	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) {
+		return Promise.reject(new AsyncJobError(`Job ${id} not found`));
+	}
+	return manager.readJobLog(id, range);
 }
 
 /** A listed job by id, under the owner scope of {@link asyncJobSnapshot}. */

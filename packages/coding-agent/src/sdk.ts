@@ -370,10 +370,12 @@ import {
 	createModelJobWidgetAuthor,
 	type JobCaptionWriter,
 	type JobWidgetAuthor,
+	JobWidgetHistory,
 	JobWidgets,
 	type ModelJobWidgetAuthorOptions,
 	resolveToolCallIntent,
 } from "./job-widgets";
+import { jobDisplayLabel } from "./async/job-label";
 import { createBrowserPrelude } from "./tools/browser/host-prelude";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
@@ -2632,6 +2634,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const asyncJobManager = !options.parentTaskPrefix
 		? new AsyncJobManager({
 				maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
+				historyDir: () => sessionManager.getArtifactsDir(),
 			})
 		: undefined;
 	if (asyncJobManager) {
@@ -2666,6 +2669,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 		asyncJobManager.widgets = new JobWidgets({
 			enabled: () => cfgAsyncWidgets.get(settings),
+			history: new JobWidgetHistory({ dir: () => sessionManager.getArtifactsDir() }),
+			// An alert reaches the job's owner like a `notify` match: a notice injected into its transcript.
+			notify: (job, alert) =>
+				session?.openAsyncNotify({
+					id: job.id,
+					type: "bash",
+					command: jobDisplayLabel(job),
+					pattern: alert.rule,
+					running: () => job.status === "running",
+				})?.({ lines: [alert.message], omitted: 0, stopped: false }),
 			author:
 				options.jobWidgetAuthor ??
 				createModelJobWidgetAuthor({ ...cheapModelOptions, onUsage: usagePurpose("job-widget") }),
