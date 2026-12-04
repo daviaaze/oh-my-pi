@@ -110,6 +110,9 @@ jobs:
           echo "integration $BASE; $UP_NAME $UP"
 
           find_conflict_issue() {
+            if [ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues)" != true ]; then
+              return 0
+            fi
             gh issue list --state open --search 'Upstream sync conflict in:title' --json number,title \
               --jq '[.[] | select(.title == "Upstream sync conflict: feat/jobs-hub")] | first | .number // empty'
           }
@@ -190,6 +193,10 @@ jobs:
           EOF
             )
             BODY=$(printf '%s\n' "$BODY" | sed 's/^          //')
+            if [ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues)" != true ]; then
+              echo "::warning title=Issues disabled::Conflict details are in this run's summary and logs. No integration branch was modified."
+              exit 1
+            fi
             n=$(find_conflict_issue)
             if [ -z "$n" ]; then
               gh issue create --title "$CONFLICT_TITLE" --body "$BODY"
