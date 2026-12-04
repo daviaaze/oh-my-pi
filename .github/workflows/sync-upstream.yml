@@ -111,7 +111,7 @@ jobs:
 
           find_conflict_issue() {
             gh issue list --state open --search 'Upstream sync conflict in:title' --json number,title \
-              --jq '[.[] | select(.title == env.CONFLICT_TITLE)] | first | .number // empty'
+              --jq '[.[] | select(.title == "Upstream sync conflict: feat/jobs-hub")] | first | .number // empty'
           }
           close_conflict_issue() {
             local n
@@ -159,7 +159,7 @@ jobs:
               echo "::error::git merge failed without conflicts (rc=$rc)"
               exit 1
             fi
-            FILES=$(printf -- '- `%s`\n' "${unmerged[@]}")
+            FILES=$(printf -- '- %s\n' "${unmerged[@]}")
             git merge --abort
             echo "action=conflict" >> "$GITHUB_OUTPUT"
             echo "::error title=Upstream merge conflict::${#unmerged[@]} conflicted file(s) merging ${UP_NAME} (${UP}) into ${INTEGRATION_BRANCH} (${BASE})"
