@@ -58,6 +58,11 @@ import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/ma
 import { ActionButton, QuietButton } from "../panels/common";
 import { editLine, type LineState } from "../settings/line-edit";
 
+/** Jobs whose widget and output the terminal cards read per refresh. */
+const CARD_JOBS = 12;
+/** Output lines a terminal card previews. */
+const CARD_PREVIEW_LINES = 2;
+
 /** One async job as the session snapshots it. */
 export interface JobsPanelJob {
 	readonly id: string;
@@ -376,6 +381,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	/** The selected job as last listed: kept while the session no longer lists it. */
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
+	/** The terminal sheet shows the selected job's detail instead of the cards. */
+	const open = signal(false);
 	/** The log view is open: the output alone, tall. */
 	const logs = signal(false);
 	/** The log view's query, and whether it is being typed. */
@@ -543,18 +550,25 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			return true;
 		}
 		if (matchesSelectCancel(key)) {
-			if (!logs()) source.close();
-			else if (query().text !== "") clearQuery();
-			else closeLogs();
+			if (logs() && query().text !== "") clearQuery();
+			else if (logs()) closeLogs();
+			else if (open()) open.set(false);
+			else source.close();
 			return true;
 		}
 		const id = selectKeyId(key);
 		switch (id) {
 			case "up":
-				move(-1);
+				if (log()) holdAt(at => at.top - 1);
+				else move(-1);
 				return true;
 			case "down":
-				move(1);
+				if (log()) holdAt(at => at.top + 1);
+				else move(1);
+				return true;
+			case "enter":
+				if (logs() || !selectedJob()) return false;
+				open.set(true);
 				return true;
 			case "x":
 				cancel();
@@ -604,17 +618,32 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		const { now: at } = snapshot();
 		const { rows, jobs, running } = view();
 		const selected = selectedJob();
+		const mode = open() || logs() ? "detail" : "cards";
+		let inspected = 0;
 		const termRows = rows.map((entry): JobsTermRow => {
 			if (entry.kind === "agent")
 				return { kind: "agent", place: entry, label: sanitizeDisplaySingleLine(entry.agent.id) };
 			const { job } = entry;
+			// Cards read each job's widget and output tail; only so many jobs are read per tick.
+			const peek = mode === "cards" && inspected++ < CARD_JOBS ? source.inspect(job.id) : undefined;
+			const preview = (peek?.output ?? "")
+				.split("\n")
+				.map(line => sanitizeDisplaySingleLine(line))
+				.filter(line => line.trim() !== "")
+				.slice(-CARD_PREVIEW_LINES);
 			return {
 				kind: "job",
+				id: job.id,
 				place: entry,
 				status: job.status,
 				type: job.type,
 				age: formatDuration(jobAge(job, at)),
 				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${job.intent}` : jobTitle(job),
+				card: {
+					...(peek?.widget ? { widget: peek.widget } : {}),
+					...(job.type === "task" && (job.intent ?? job.caption) ? { stage: job.intent ?? job.caption } : {}),
+					preview,
+				},
 			};
 		});
 		return {
@@ -622,7 +651,8 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
-			detail: selected ? termDetail(selected, detail(), shown(), log()) : undefined,
+			mode,
+			detail: selected && mode === "detail" ? termDetail(selected, detail(), shown(), log()) : undefined,
 		};
 	});
 

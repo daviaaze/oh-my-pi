@@ -180,33 +180,70 @@ test("moves selection across a painted heading and keeps row actions keyed by jo
 	withGroupedJobs((root, list, cancelled) => {
 		const theme = currentTheme();
 		const env = staticEnvironment(theme);
+		const branch = theme.symbols.symbol("tree.branch");
 		const last = theme.symbols.symbol("tree.last");
 		const at = `${theme.symbols.symbol("nav.cursor")} `;
 		const run = theme.symbols.symbol("status.running");
+		const bash = `${theme.symbols.symbol("format.bracketLeft")}bash${theme.symbols.symbol("format.bracketRight")}`;
+		// One card per job, a heading above its subagent's first card; ANSI, rules, header, hint and blank rows dropped.
 		const groupRows = () =>
 			paintNode(env, root, 80)
-				.rows.slice(4, 8)
-				.map(row => row.replace(/\x1b\[[0-9;]*m/g, ""));
+				.rows.map(row =>
+					row
+						.replace(/\x1b\[[0-9;]*m/g, "")
+						.replace(/ {2,}/g, " ")
+						.trimEnd(),
+				)
+				.filter(row => row.trim() !== "" && !/^─+$/.test(row.trim()) && !/Background jobs|esc close/.test(row));
 		expect(groupRows()).toEqual([
-			`${at}${last} ${run} bash 1.0s  sort ledger`,
-			"  Verify",
-			`  ${last} ${run} bash 7.0s  check diff`,
-			`  ${run} bash 10.0s  run suite`,
+			" Audit",
+			` ${branch} ${run} ${bash} read ledger audit-1 2.0s`,
+			`${at}${last} ${run} ${bash} sort ledger audit-2 1.0s`,
+			" Verify",
+			` ${last} ${run} ${bash} check diff verify 7.0s`,
+			` ${run} ${bash} run suite main 10.0s`,
 		]);
 
 		bubbleKey([root], keyFromRaw("\x1b[B"));
 		expect(groupRows()).toEqual([
-			`  ${last} ${run} bash 1.0s  sort ledger`,
-			"  Verify",
-			`${at}${last} ${run} bash 7.0s  check diff`,
-			`  ${run} bash 10.0s  run suite`,
+			" Audit",
+			` ${branch} ${run} ${bash} read ledger audit-1 2.0s`,
+			` ${last} ${run} ${bash} sort ledger audit-2 1.0s`,
+			" Verify",
+			`${at}${last} ${run} ${bash} check diff verify 7.0s`,
+			` ${run} ${bash} run suite main 10.0s`,
 		]);
 
 		expect(bubbleEvent(pathTo([root], list()), { type: "activate", key: LIST_PATH, item: "main" })).toBe(true);
-		expect(groupRows()[3]).toBe(`${at}${run} bash 10.0s  run suite`);
+		expect(groupRows()[5]).toBe(`${at}${run} ${bash} run suite main 10.0s`);
 		bubbleKey([root], keyFromRaw("x"));
 		expect(cancelled).toEqual(["main"]);
 	});
+});
+
+test("Enter opens a card's detail in the terminal sheet and Esc steps back before closing", () => {
+	let closed = 0;
+	const source: JobsPanelSource = {
+		load: () => JOBS,
+		inspect: id => ({ pids: [], cwd: "/work", output: `${id} output\n` }),
+		close: () => void closed++,
+	};
+	const { root, dispose } = mountPanel(source, "bash-1");
+	try {
+		expect(propOf(root, "term")).toMatchObject({ mode: "cards" });
+		bubbleKey([root], keyFromRaw("\r"));
+		expect(propOf(root, "term")).toMatchObject({ mode: "detail" });
+		bubbleKey([root], keyFromRaw("l"));
+		bubbleKey([root], keyFromRaw("\x1b"));
+		expect(propOf(root, "term")).toMatchObject({ mode: "detail" });
+		bubbleKey([root], keyFromRaw("\x1b"));
+		expect(propOf(root, "term")).toMatchObject({ mode: "cards" });
+		expect(closed).toBe(0);
+		bubbleKey([root], keyFromRaw("\x1b"));
+		expect(closed).toBe(1);
+	} finally {
+		dispose();
+	}
 });
 
 function mountPanel(source: JobsPanelSource, selected: string): { root: UiNode; dispose: () => void } {
