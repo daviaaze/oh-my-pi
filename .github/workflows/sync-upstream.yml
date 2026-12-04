@@ -1,0 +1,448 @@
+name: Sync upstream into feat/jobs-hub
+
+# Fork-only automation (daviaaze/oh-my-pi). Polls can1357/oh-my-pi `main`,
+# builds a merge candidate on top of the integration branch (merge, never
+# rebase), opens/updates exactly one PR (sync/upstream -> feat/jobs-hub),
+# validates the Jobs Hub tests plus the Nix package, and fast-forwards the
+# integration branch to that exact validated candidate only if it is still
+# unchanged. Conflicts are reported in an issue and the run stops; nothing is
+# ever force-pushed to the integration branch. Only the job-scoped GITHUB_TOKEN
+# is used.
+#
+# Limitation of GITHUB_TOKEN: it cannot create/update files under
+# .github/workflows. The candidate therefore keeps the integration branch's
+# version of those files (listed in the PR body); upstream workflow changes are
+# not applied automatically.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "Upstream ref/sha to merge instead of main (testing)"
+        type: string
+        default: ""
+      dry_run:
+        description: "Build + validate a candidate on sync/dry-run; no PR, no publish"
+        type: boolean
+        default: false
+      revalidate:
+        description: "Re-run validation even if this candidate already has a recorded result"
+        type: boolean
+        default: false
+
+# One sync at a time; later polls queue instead of cancelling a validation.
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: can1357/oh-my-pi
+  INTEGRATION_BRANCH: feat/jobs-hub
+  STATUS_CONTEXT: upstream-sync/validation
+  CONFLICT_TITLE: "Upstream sync conflict: feat/jobs-hub"
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  prepare:
+    name: Build merge candidate
+    if: github.repository == 'daviaaze/oh-my-pi'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      statuses: write
+    outputs:
+      action: ${{ steps.merge.outputs.action }}
+      base: ${{ steps.merge.outputs.base }}
+      up: ${{ steps.merge.outputs.up }}
+      cand: ${{ steps.merge.outputs.cand }}
+      branch: ${{ steps.merge.outputs.branch }}
+      pr: ${{ steps.merge.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/jobs-hub
+          fetch-depth: 0
+      - name: Fetch upstream and build candidate
+        id: merge
+        shell: bash
+        env:
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          REVALIDATE: ${{ inputs.revalidate }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+
+          if [ -n "$UPSTREAM_REF" ]; then
+            git fetch --no-tags upstream "$UPSTREAM_REF"
+            UP=$(git rev-parse 'FETCH_HEAD^{commit}')
+            UP_NAME="upstream ${UPSTREAM_REF}"
+          else
+            git fetch --no-tags upstream main
+            UP=$(git rev-parse 'FETCH_HEAD^{commit}')
+            UP_NAME="upstream/main"
+          fi
+          BASE=$(git rev-parse HEAD)
+          [ "$BASE" = "$(git rev-parse "origin/${INTEGRATION_BRANCH}")" ]
+
+          if [ "$DRY_RUN" = true ]; then
+            BRANCH=sync/dry-run
+          else
+            BRANCH=sync/upstream
+          fi
+          {
+            echo "base=$BASE"
+            echo "up=$UP"
+            echo "branch=$BRANCH"
+          } >> "$GITHUB_OUTPUT"
+          echo "integration $BASE; $UP_NAME $UP"
+
+          find_conflict_issue() {
+            gh issue list --state open --search 'Upstream sync conflict in:title' --json number,title \
+              --jq '[.[] | select(.title == env.CONFLICT_TITLE)] | first | .number // empty'
+          }
+          close_conflict_issue() {
+            local n
+            n=$(find_conflict_issue)
+            if [ -n "$n" ]; then
+              gh issue close "$n" --comment "Resolved: ${INTEGRATION_BRANCH} (${BASE}) now merges ${UP_NAME} (${UP}) without conflicts, or already contains it. ${RUN_URL}"
+            fi
+          }
+
+          if git merge-base --is-ancestor "$UP" "$BASE"; then
+            echo "action=noop" >> "$GITHUB_OUTPUT"
+            echo "Upstream $UP is already contained in ${INTEGRATION_BRANCH}; nothing to do."
+            [ "$DRY_RUN" = true ] || close_conflict_issue
+            exit 0
+          fi
+
+          # Deterministic candidate: same BASE + UP always yields the same SHA,
+          # so a recorded validation status stays attached to it across polls.
+          UP_DATE=$(git show -s --format=%cI "$UP")
+          export GIT_AUTHOR_DATE="$UP_DATE" GIT_COMMITTER_DATE="$UP_DATE"
+
+          set +e
+          git merge --no-ff --no-commit "$UP" > merge.log 2>&1
+          rc=$?
+          set -e
+          cat merge.log
+
+          # GITHUB_TOKEN may not touch .github/workflows: keep the integration
+          # branch's version of every workflow path the merge changed.
+          WF_NOTE=""
+          mapfile -t wf_paths < <(git diff --name-only "$BASE" -- .github/workflows)
+          for p in "${wf_paths[@]}"; do
+            [ -n "$p" ] || continue
+            if git cat-file -e "${BASE}:${p}" 2>/dev/null; then
+              git checkout "$BASE" -- "$p"
+            else
+              git rm -f -q --ignore-unmatch -- "$p"
+            fi
+            WF_NOTE="${WF_NOTE}- \`${p}\`"$'\n'
+          done
+
+          mapfile -t unmerged < <(git diff --name-only --diff-filter=U)
+          if [ "${#unmerged[@]}" -gt 0 ] || { [ "$rc" -ne 0 ] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; }; then
+            if [ "${#unmerged[@]}" -eq 0 ]; then
+              echo "::error::git merge failed without conflicts (rc=$rc)"
+              exit 1
+            fi
+            FILES=$(printf -- '- `%s`\n' "${unmerged[@]}")
+            git merge --abort
+            echo "action=conflict" >> "$GITHUB_OUTPUT"
+            echo "::error title=Upstream merge conflict::${#unmerged[@]} conflicted file(s) merging ${UP_NAME} (${UP}) into ${INTEGRATION_BRANCH} (${BASE})"
+            {
+              echo "### Upstream merge conflict"
+              echo "Merging \`${UP_NAME}\` (\`${UP}\`) into \`${INTEGRATION_BRANCH}\` (\`${BASE}\`):"
+              echo "$FILES"
+            } >> "$GITHUB_STEP_SUMMARY"
+            if [ "$DRY_RUN" = true ]; then
+              exit 1
+            fi
+            MARKER="<!-- upstream-sync base=${BASE} up=${UP} -->"
+            BODY=$(cat <<EOF
+          ${MARKER}
+          Automatic merge of \`${UP_NAME}\` (\`${UP}\`) into \`${INTEGRATION_BRANCH}\` (\`${BASE}\`) conflicts in:
+
+          ${FILES}
+
+          Nothing was pushed to \`${INTEGRATION_BRANCH}\`; sync stops until this is resolved. To resolve locally:
+
+          \`\`\`sh
+          git fetch upstream && git checkout ${INTEGRATION_BRANCH}
+          git merge ${UP}   # resolve, commit
+          git push origin ${INTEGRATION_BRANCH}
+          \`\`\`
+
+          Detected by ${RUN_URL}. This issue closes itself once the merge is clean or upstream is contained.
+          EOF
+            )
+            BODY=$(printf '%s\n' "$BODY" | sed 's/^          //')
+            n=$(find_conflict_issue)
+            if [ -z "$n" ]; then
+              gh issue create --title "$CONFLICT_TITLE" --body "$BODY"
+            elif ! gh issue view "$n" --json body --jq .body | grep -qF -- "$MARKER"; then
+              gh issue edit "$n" --body "$BODY"
+              gh issue comment "$n" --body "Conflict set changed (integration ${BASE}, upstream ${UP}). ${RUN_URL}"
+            else
+              echo "Conflict already reported in #$n for this exact base/upstream pair; staying stopped."
+              exit 0
+            fi
+            exit 1
+          fi
+
+          UP_SHORT=$(git rev-parse --short=10 "$UP")
+          git commit -q -m "Merge ${UP_NAME} (${UP_SHORT}) into ${INTEGRATION_BRANCH}" \
+            -m "Automatic upstream sync of ${UPSTREAM_REPO}@${UP}."
+          CAND=$(git rev-parse HEAD)
+          echo "cand=$CAND" >> "$GITHUB_OUTPUT"
+          echo "candidate $CAND"
+          [ "$DRY_RUN" = true ] || close_conflict_issue
+
+          # Dedicated sync branch only; the integration branch is never forced.
+          git push --force origin "${CAND}:refs/heads/${BRANCH}"
+
+          COUNT=$(git rev-list --count "${BASE}..${UP}")
+          WF_BLOCK=""
+          if [ -n "$WF_NOTE" ]; then
+            WF_BLOCK=$'\n'"GITHUB_TOKEN cannot modify workflow files, so these keep the \`${INTEGRATION_BRANCH}\` version (upstream changes to them are not applied):"$'\n\n'"${WF_NOTE}"
+          fi
+          PR_BODY=$(cat <<EOF
+          Automatic merge (no rebase) of \`${UP_NAME}\` into \`${INTEGRATION_BRANCH}\`.
+
+          | | |
+          |---|---|
+          | Integration base | \`${BASE}\` |
+          | Upstream | \`${UP}\` (${COUNT} commits not in base) |
+          | Candidate | \`${CAND}\` |
+          ${WF_BLOCK}
+          Validation (this exact candidate): Jobs Hub tests, \`nix flake check\` and a thin-LTO \`nix build .#omp\` with smoke test. The workflow fast-forwards \`${INTEGRATION_BRANCH}\` to the candidate only when all pass and \`${INTEGRATION_BRANCH}\` is still \`${BASE}\`; otherwise it stays open.
+
+          Latest run: ${RUN_URL}
+          EOF
+          )
+          PR_BODY=$(printf '%s\n' "$PR_BODY" | sed 's/^          //')
+
+          PR=""
+          if [ "$DRY_RUN" != true ]; then
+            PR=$(gh pr list --head "$BRANCH" --base "$INTEGRATION_BRANCH" --state open --json number --jq '.[0].number // empty')
+            TITLE="Sync upstream ${UP_SHORT} into ${INTEGRATION_BRANCH}"
+            if [ -z "$PR" ]; then
+              gh pr create --head "$BRANCH" --base "$INTEGRATION_BRANCH" --title "$TITLE" --body "$PR_BODY"
+              PR=$(gh pr list --head "$BRANCH" --base "$INTEGRATION_BRANCH" --state open --json number --jq '.[0].number')
+            else
+              gh pr edit "$PR" --title "$TITLE" --body "$PR_BODY"
+            fi
+            echo "pr=$PR" >> "$GITHUB_OUTPUT"
+            echo "PR #$PR"
+          fi
+
+          STATE=""
+          if [ "$DRY_RUN" != true ] && [ "$REVALIDATE" != true ]; then
+            STATE=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CAND}/statuses?per_page=100" \
+              --jq '[.[] | select(.context == env.STATUS_CONTEXT)] | first | .state // ""')
+          fi
+          case "$STATE" in
+            success)
+              echo "action=publish" >> "$GITHUB_OUTPUT"
+              echo "Candidate already validated; going straight to publish."
+              ;;
+            failure|error)
+              echo "action=skip" >> "$GITHUB_OUTPUT"
+              echo "::warning title=Candidate previously failed validation::${CAND} failed; waiting for upstream or ${INTEGRATION_BRANCH} to move (or dispatch with revalidate)."
+              ;;
+            *)
+              echo "action=validate" >> "$GITHUB_OUTPUT"
+              if [ "$DRY_RUN" != true ]; then
+                gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${CAND}" \
+                  -f state=pending -f context="$STATUS_CONTEXT" \
+                  -f description="Validating Jobs Hub tests and Nix package" -f target_url="$RUN_URL" >/dev/null
+              fi
+              ;;
+          esac
+
+  test:
+    name: Jobs Hub tests
+    needs: prepare
+    if: needs.prepare.outputs.action == 'validate'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.cand }}
+      - uses: ./.github/actions/bun-install
+      # Same source the upstream PR path uses: release natives from npm.
+      - name: Fetch release native addons (npm)
+        run: |
+          set -euo pipefail
+          tarball="$(npm view @oh-my-pi/pi-natives-linux-x64@latest dist.tarball)"
+          echo "Fetching $tarball"
+          curl -fsSL --retry 3 "$tarball" | tar -xz -C "$RUNNER_TEMP"
+          mkdir -p packages/natives/native
+          cp "$RUNNER_TEMP/package/pi_natives.linux-x64-baseline.node" packages/natives/native/
+          cp "$RUNNER_TEMP/package/pi_natives.linux-x64-modern.node" packages/natives/native/
+      - name: Run Jobs Hub test files
+        working-directory: packages/coding-agent
+        env:
+          OMP_TEST_TIMEOUT: "120"
+        run: |
+          set -uo pipefail
+          files=(
+            test/acp-builtins.test.ts
+            test/async-job-history.test.ts
+            test/eval/job-log-path.test.ts
+            test/job-widgets/alerts-plot.test.ts
+            test/job-widgets/history.test.ts
+            test/modes/controllers/jobs-command.test.ts
+            test/modes/job-log-reader.test.ts
+            test/modes/jobs-hub-spill.test.tsx
+            test/session/async-job-views-task-transcript.test.ts
+            test/thread/async-jobs-log.test.ts
+            test/thread/runtime-service.test.ts
+            test/ui/overlays/pickers/jobs-panel.test.tsx
+          )
+          failed=0
+          for f in "${files[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::Jobs Hub test file missing from candidate: $f"
+              failed=1
+              continue
+            fi
+            echo "::group::bun test $f"
+            # One process per file, like the repo's own test runner chunks.
+            if ! bun test --timeout $((OMP_TEST_TIMEOUT * 1000)) "$f"; then
+              echo "::error::failed: $f"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+  nix:
+    name: Nix package
+    needs: prepare
+    if: needs.prepare.outputs.action == 'validate'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.cand }}
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - name: Evaluate every supported system
+        run: nix flake check --all-systems --no-build --show-trace
+      - name: Verify generated Bun dependencies
+        run: nix build --no-link .#checks.x86_64-linux.bun-lock --show-trace
+      - name: Build omp with thin LTO
+        run: |
+          out=$(nix build --no-link --print-out-paths --print-build-logs --show-trace --impure \
+            --expr "(builtins.getFlake \"git+file://$GITHUB_WORKSPACE\").packages.x86_64-linux.omp.override { withFatLto = false; }")
+          echo "OMP_OUT=$out" >> "$GITHUB_ENV"
+      - name: Smoke-test omp
+        run: |
+          "$OMP_OUT/bin/omp" --version
+          "$OMP_OUT/bin/omp" --smoke-test
+
+  report:
+    name: Record validation result
+    needs: [prepare, test, nix]
+    if: always() && needs.prepare.outputs.action == 'validate'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: write
+    steps:
+      - name: Post status and PR comment
+        env:
+          CAND: ${{ needs.prepare.outputs.cand }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          TEST: ${{ needs.test.result }}
+          NIX: ${{ needs.nix.result }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$TEST" = success ] && [ "$NIX" = success ]; then
+            state=success
+            desc="Jobs Hub tests and Nix package passed"
+          elif [ "$TEST" = cancelled ] || [ "$NIX" = cancelled ]; then
+            echo "Validation cancelled; leaving the status pending so the next poll retries."
+            exit 0
+          else
+            state=failure
+            desc="Validation failed (tests: $TEST, nix: $NIX)"
+          fi
+          echo "$desc"
+          [ "$DRY_RUN" != true ] || exit 0
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${CAND}" \
+            -f state="$state" -f context="$STATUS_CONTEXT" -f description="$desc" -f target_url="$RUN_URL" >/dev/null
+          if [ -n "$PR" ]; then
+            gh pr comment "$PR" --body "Validation of \`${CAND}\`: **${state}** (Jobs Hub tests: ${TEST}, Nix package: ${NIX}). ${RUN_URL}"
+          fi
+
+  publish:
+    name: Fast-forward integration branch
+    needs: [prepare, report]
+    if: >-
+      always() && !cancelled() && inputs.dry_run != true &&
+      (needs.prepare.outputs.action == 'publish' ||
+      (needs.prepare.outputs.action == 'validate' && needs.report.result == 'success'))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/jobs-hub
+          fetch-depth: 0
+      - name: Publish validated candidate
+        shell: bash
+        env:
+          BASE: ${{ needs.prepare.outputs.base }}
+          CAND: ${{ needs.prepare.outputs.cand }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # Only a recorded success for this exact candidate SHA may be published.
+          state=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${CAND}/statuses?per_page=100" \
+            --jq '[.[] | select(.context == env.STATUS_CONTEXT)] | first | .state // ""')
+          [ "$state" = success ] || { echo "::error::no validated success recorded for $CAND (state: '$state')"; exit 1; }
+
+          cur=$(git ls-remote origin "refs/heads/${INTEGRATION_BRANCH}" | cut -f1)
+          sync=$(git ls-remote origin "refs/heads/${BRANCH}" | cut -f1)
+          if [ "$cur" != "$BASE" ] || [ "$sync" != "$CAND" ]; then
+            msg="Not published: integration is ${cur} (validated against ${BASE}), ${BRANCH} is ${sync} (validated ${CAND}). The next poll rebuilds from the current state; nothing was overwritten."
+            echo "::warning title=Candidate is stale::$msg"
+            [ -z "$PR" ] || gh pr comment "$PR" --body "$msg ${RUN_URL}"
+            exit 0
+          fi
+          git fetch --no-tags origin "$BRANCH"
+          [ "$(git rev-parse FETCH_HEAD)" = "$CAND" ]
+          git merge-base --is-ancestor "$BASE" "$CAND"
+          # Plain (non-force) push: rejected unless it is a pure fast-forward of
+          # the unchanged base, so nothing can be overwritten.
+          git push origin "${CAND}:refs/heads/${INTEGRATION_BRANCH}"
+          echo "Published ${CAND} to ${INTEGRATION_BRANCH}."
+          [ -z "$PR" ] || gh pr comment "$PR" --body "Fast-forwarded \`${INTEGRATION_BRANCH}\` from \`${BASE}\` to the validated candidate \`${CAND}\`. ${RUN_URL}"
