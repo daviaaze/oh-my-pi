@@ -80,6 +80,7 @@ import type {
 	EphemeralTurnResult,
 	Prewalk,
 	PromptOptions,
+	QueueSnapshot,
 	ResolvedRoleModel,
 	RoleModelCycle,
 	RoleModelCycleResult,
@@ -106,6 +107,7 @@ import {
 	type TranscriptSessionContextOptions,
 } from "../session/session-context";
 import type { CustomEntry, SessionEntry } from "../session/session-entries";
+import { recordPredictionAcceptance, recordPredictionOffers } from "../session/session-index";
 import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../session/session-manager";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
@@ -277,6 +279,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
+	/** Request traces stay on the worker that sends the requests. */
+	readonly requests = undefined;
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
@@ -376,6 +380,13 @@ export class RemoteAgentSession implements AgentViewSession {
 			flush: () => this.#command("flushSession"),
 			ensureOnDisk: () => this.#command("ensureOnDisk"),
 			appendModelUsage: (usage, owner) => this.#notify("appendModelUsage", toWireData(usage), owner),
+			recordPredictionOffers: (leafId, choices) => {
+				const { sessionFile, sessionId } = this.#state;
+				if (!sessionFile) return undefined;
+				const turnId = this.#entryIndex.predictionTurnId(leafId);
+				return turnId === undefined ? undefined : recordPredictionOffers(sessionFile, sessionId, turnId, choices);
+			},
+			recordPredictionAcceptance,
 			putBlob: (data: Buffer, options?: BlobPutOptions): Promise<BlobPutResult> => blobs().put(data, options),
 			putBlobSync: (data: Buffer, options?: BlobPutOptions): BlobPutResult => blobs().putSync(data, options),
 			getArtifactPath: id => this.#command("getArtifactPath", id),
@@ -741,7 +752,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#builtInTools.has(name);
 	}
 
-	getQueuedMessages(): { steering: readonly string[]; followUp: readonly string[]; liveSteered: number } {
+	getQueuedMessages(): QueueSnapshot {
 		return this.#view.queuedMessages;
 	}
 
@@ -767,7 +778,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: withoutIndex(queue.steering, steering), followUp: queue.followUp },
-				queuedMessages: { ...chips, steering: withoutIndex(chips.steering, chip) },
+				queuedMessages: {
+					...chips,
+					steering: withoutIndex(chips.steering, chip),
+					richText: chips.richText && { ...chips.richText, steering: withoutIndex(chips.richText.steering, chip) },
+				},
 			};
 		} else if (followUp >= 0) {
 			popped = queue.followUp[followUp];
@@ -776,7 +791,11 @@ export class RemoteAgentSession implements AgentViewSession {
 			this.#view = {
 				...this.#view,
 				restorableQueue: { steering: queue.steering, followUp: withoutIndex(queue.followUp, followUp) },
-				queuedMessages: { ...chips, followUp: withoutIndex(chips.followUp, chip) },
+				queuedMessages: {
+					...chips,
+					followUp: withoutIndex(chips.followUp, chip),
+					richText: chips.richText && { ...chips.richText, followUp: withoutIndex(chips.richText.followUp, chip) },
+				},
 			};
 		} else {
 			return undefined;
